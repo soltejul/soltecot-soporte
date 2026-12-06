@@ -273,8 +273,22 @@ async function registrarFinanzasEnFacturacion(
     }
 }
 
-async function procesarCitaEnCalendar(telefono: string, fechaIso: string, mensajeCliente: string) {
+async function procesarCitaEnCalendar(
+    telefono: string,
+    fechaIso: string,
+    mensajeCliente: string,
+    rangosBloqueados: { inicioIso: string; finIso: string; motivo: string }[] = []
+) {
     try {
+        // 🛡️ ESCUDO CONTRA DÍAS BLOQUEADOS EN NEON DB
+        const fechaSoloDia = fechaIso.split('T')[0]
+        const caeEnBloqueo = rangosBloqueados.some(
+            r => fechaSoloDia >= r.inicioIso && fechaSoloDia <= r.finIso
+        )
+        if (caeEnBloqueo) {
+            return { exitoso: false, motivo: 'bloqueado' }
+        }
+
         const auth = obtenerAuthGoogle(['https://www.googleapis.com/auth/calendar'])
         const calendar = google.calendar({ version: 'v3', auth })
 
@@ -343,6 +357,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                 model: 'gemini-2.5-flash',
                 contents: memoriaB2B,
                 config: {
+                    thinkingConfig: { thinkingBudget: 0 },
                     systemInstruction: `Eres el Asistente Comercial de IA de Soltec B2B en WhatsApp. Tu único objetivo es calificar de manera ejecutiva a encargados de PYMEs para agendar una sesión de consultoría técnica en Google Meet con el Ingeniero Julio. 
                     📅 HOY ES: ${fechaHoyB2B}.
                     Recopila con mucha amabilidad pero de forma directa: Nombre Completo del contacto, Nombre de la Empresa y la Cantidad aproximada de equipos informáticos a cubrir.
@@ -353,7 +368,10 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
 
             const respuestaRawB2B = responseB2B.text || '';
             const matchDataB2B = respuestaRawB2B.match(/\[DATA_LEAD_B2B\]:\s*([^\n\r]+)/i);
-            let respuestaWhatsAppB2B = respuestaRawB2B.replace(/\[DATA_LEAD_B2B\]:[^\n]*/gi, '').trim();
+            let respuestaWhatsAppB2B = respuestaRawB2B
+                .replace(/^THOUGHT[\s\S]*?(?=\n\n[¡¿A-Z0-9*])/i, '')
+                .replace(/\[DATA_LEAD_B2B\]:[^\n]*/gi, '')
+                .trim();
 
             if (matchDataB2B) {
                 const camposB2B = matchDataB2B[1].split('|');
@@ -564,31 +582,86 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
     const costoPactado = (esPreventaActiva && ticketMasReciente.costoReparacion)
         ? `$${ticketMasReciente.costoReparacion} MXN` : 'Por cotizar';
 
-    let instruccionesCalendario = "";
-    try {
-        const hoy = new Date();
-        hoy.setHours(0, 0, 0, 0);
+    // =========================================================================
+    // 📅 CÁLCULO EXACTO DE AGENDA DISPONIBLE (HORA MÉXICO + BLOQUEOS NEON DB)
+    // =========================================================================
+    const ahoraMxStr = new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' });
+    const hoyMx = new Date(ahoraMxStr);
+    const fechaHoyString = hoyMx.toLocaleDateString('es-MX', {
+        weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
+    });
 
+    const formatIsoLocal = (d: Date) => {
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${y}-${m}-${day}`;
+    };
+
+    const hoyIso = formatIsoLocal(hoyMx);
+    const rangosBloqueados: { inicioIso: string; finIso: string; motivo: string }[] = [];
+
+    try {
         const prismaAny = prisma as any;
         const bloqueos = await prismaAny.bloqueoAgenda?.findMany({
-            where: { fechaFin: { gte: hoy } },
             orderBy: { fechaInicio: 'asc' }
         }) ?? [];
 
-        if (bloqueos.length > 0) {
-            const listaFechas = bloqueos.map((b: any) => {
-                const inicio = new Date(b.fechaInicio).toLocaleDateString('es-MX', {
-                    timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+        for (const b of bloqueos) {
+            const iniStr = new Date(b.fechaInicio).toISOString().split('T')[0];
+            const finStr = new Date(b.fechaFin).toISOString().split('T')[0];
+            if (finStr >= hoyIso) {
+                rangosBloqueados.push({
+                    inicioIso: iniStr,
+                    finIso: finStr,
+                    motivo: b.motivo || 'Fuera de laboratorio / Actividades externas'
                 });
-                const fin = new Date(b.fechaFin).toLocaleDateString('es-MX', {
-                    timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
-                });
-                return `• Del ${inicio} al ${fin} (Motivo: ${b.motivo || 'Fuera de laboratorio / Actividades externas'})`;
-            }).join('\n');
-
-            instruccionesCalendario = `🚨 INSTRUCCIÓN DE DÍAS INACTIVOS: El laboratorio NO recibe equipos en estas fechas:\n${listaFechas}`;
+            }
         }
-    } catch (errBloqueos) { }
+    } catch (errBloqueos) {
+        console.error('🔴 Error leyendo bloqueos de agenda:', errBloqueos);
+    }
+
+    const estaBloqueadoIso = (isoDate: string) => {
+        return rangosBloqueados.some(r => isoDate >= r.inicioIso && isoDate <= r.finIso);
+    };
+
+    const diasDisponiblesReales: string[] = [];
+    const cursorDia = new Date(hoyMx);
+    cursorDia.setDate(cursorDia.getDate() + 1);
+
+    for (let i = 0; i < 45 && diasDisponiblesReales.length < 5; i++) {
+        const diaSemana = cursorDia.getDay(); // 0=Dom, 1=Lun, 2=Mar, 3=Mié, 4=Jue, 5=Vie, 6=Sáb
+        const isoActual = formatIsoLocal(cursorDia);
+        const esDiaLaboral = (diaSemana >= 1 && diaSemana <= 4) || diaSemana === 6;
+
+        if (esDiaLaboral && !estaBloqueadoIso(isoActual)) {
+            const nombreFecha = cursorDia.toLocaleDateString('es-MX', {
+                weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+            });
+            const horarioDia = diaSemana === 6 ? '11:00 AM a 2:00 PM' : '7:00 PM a 9:00 PM';
+            diasDisponiblesReales.push(`• ${nombreFecha} [${isoActual}] -> Horario: ${horarioDia}`);
+        }
+        cursorDia.setDate(cursorDia.getDate() + 1);
+    }
+
+    const bloqueBloqueosTexto = rangosBloqueados.length > 0
+        ? `🚨 DÍAS CERRADOS / BLOQUEADOS EN SISTEMA (PROHIBIDO AGENDAR AQUÍ):\n${rangosBloqueados.map(r => {
+            const dIni = new Date(`${r.inicioIso}T12:00:00`).toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+            const dFin = new Date(`${r.finIso}T12:00:00`).toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+            return `• Del ${dIni} al ${dFin} (Motivo: ${r.motivo})`;
+        }).join('\n')}\n\n`
+        : '';
+
+    const instruccionesCalendario = `${bloqueBloqueosTexto}✅ PRÓXIMAS FECHAS REALES DISPONIBLES PARA CITAS (USA ÚNICAMENTE ESTAS):\n${diasDisponiblesReales.join('\n')}`;
+
+    const sabadoCalc = new Date(hoyMx);
+    sabadoCalc.setDate(hoyMx.getDate() + ((6 - hoyMx.getDay() + 7) % 7));
+    const fechaSabadoISO = formatIsoLocal(sabadoCalc);
+
+    const domingoCalc = new Date(hoyMx);
+    domingoCalc.setDate(hoyMx.getDate() + ((0 - hoyMx.getDay() + 7) % 7));
+    const fechaDomingoISO = formatIsoLocal(domingoCalc);
 
     const MAX_REINTENTOS = 3
     let respuestaRaw = ''
@@ -597,21 +670,6 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
     for (let intento = 1; intento <= MAX_REINTENTOS; intento++) {
         try {
             const ai = new GoogleGenAI({ apiKey })
-
-            const hoyCalc = new Date();
-            const fechaHoyString = hoyCalc.toLocaleDateString('es-MX', {
-                timeZone: 'America/Mexico_City',
-                weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'
-            });
-
-            const sabadoCalc = new Date(hoyCalc);
-            sabadoCalc.setDate(hoyCalc.getDate() + ((6 - hoyCalc.getDay() + 7) % 7));
-            const fechaSabadoISO = sabadoCalc.toISOString().split('T')[0];
-
-            const domingoCalc = new Date(hoyCalc);
-            domingoCalc.setDate(hoyCalc.getDate() + ((0 - hoyCalc.getDay() + 7) % 7));
-            const fechaDomingoISO = domingoCalc.toISOString().split('T')[0];
-
             const promocionEnviosActiva = await verificarPromocionEnviosActiva();
 
             const [serviciosActivos, configTaller] = await Promise.all([
@@ -648,7 +706,10 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
             const response = await ai.models.generateContent({
                 model: 'gemini-2.5-flash',
                 contents: historial,
-                config: { systemInstruction }
+                config: {
+                    systemInstruction,
+                    thinkingConfig: { thinkingBudget: 0 }
+                }
             })
             respuestaRaw = response.text || ''
             break
@@ -681,9 +742,11 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
         const debeEnviarFlyer = respuestaRaw.includes('__ENVIAR_FLYER__');
 
         let respuestaWhatsApp = respuestaRaw
+            .replace(/^THOUGHT[\s\S]*?(?=\n\n[¡¿A-Z0-9*])/i, '')
             .replace(/_?_?AGENDAR_VISITA_?_?:[^\n]*/gi, '')
             .replace(/_?_?GENERAR_GUIA_?_?:[^\n]*/gi, '')
             .replace(/_?_?FECHA_CITA_?_?:[^\n]*/gi, '')
+            .replace(/\[ISO_DATE:[^\]]*\]/gi, '')
             .replace(/\[DATA_CRM\]:[^\n]*/gi, '')
             .replace(/_?_?DATOS_CRM_?_?:[^\n]*/gi, '')
             .replace(/\[DATA_FISCAL\]:[^\n]*/gi, '')
@@ -783,7 +846,12 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                 respuestaWhatsApp = `¡Entendido! Para poder agendar tu visita, ¿podrías indicarme la fecha y hora exacta? 🗓️`
                 estatusLead = 'POR_AGENDAR'
             } else {
-                const resultadoAgenda = await procesarCitaEnCalendar(telefonoParaCita, fechaExtraida, mensajeCliente)
+                const resultadoAgenda = await procesarCitaEnCalendar(
+                    telefonoParaCita,
+                    fechaExtraida,
+                    mensajeCliente,
+                    rangosBloqueados
+                )
                 if (resultadoAgenda.exitoso) {
                     if (!resultadoAgenda.yaExistia) {
                         respuestaWhatsApp = `${respuestaWhatsApp}\n\n🎫 *Cita Confirmada en Laboratorio*\n📅 *Fecha:* ${fechaParseada.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })}\n⏰ *Hora:* ${fechaParseada.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}\n\n¡Tu espacio de recepción ha quedado reservado con éxito! 🛠️⚙️`
@@ -857,7 +925,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                     await dispararAlertaInmediata(
                         telefonoParaCita,
                         'ERROR_HORARIO',
-                        `⚠️ CRUCE DE HORARIOS: ${nombreCrm} intentó agendar (${fechaExtraida}) pero el espacio está ocupado. Se desactivó el bot para atención manual.`
+                        `⚠️ CRUCE DE HORARIOS: ${nombreCrm} intentó agendar (${fechaExtraida}) pero el espacio está ocupado o bloqueado. Se desactivó el bot para atención manual.`
                     );
 
                     estatusLead = 'POR_AGENDAR'
@@ -954,7 +1022,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                     where: { id: clienteFresco.id },
                     data: {
                         ultimaActividad: new Date(),
-                        tieneMensajesSinLeer: false // Apagamos alerta si la IA se encargó
+                        tieneMensajesSinLeer: false
                     }
                 });
 
@@ -986,7 +1054,6 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
 
         const estatusSatCalculado = reqFactura === 'SI' ? 'PENDIENTE TIMBRADO' : 'NO REQUIERE'
 
-        // Asignamos las variables faltantes
         const folioParaGoogle = ticketMasReciente?.numeroOrden || 'SOL-REM-PENDIENTE'
         const equipoYFalla = `${dispositivoCrm} - ${fallaCrm}`
 
@@ -1088,7 +1155,6 @@ export async function POST(req: Request) {
                 }
             })
 
-            // 🟢 REGISTRAMOS EL MENSAJE COMO "SIN LEER" DESDE QUE ENTRA
             if (!cliente) {
                 cliente = await prisma.cliente.create({
                     data: {
