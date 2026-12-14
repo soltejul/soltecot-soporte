@@ -27,7 +27,6 @@ interface ChatPanelProps {
     handleEnviarMensaje: () => Promise<void>
 }
 
-// 📅 FORMATEADOR INTELIGENTE DE FECHA Y HORA (CDMX)
 function formatearFechaHora(fechaIso: string) {
     if (!fechaIso) return ''
     const fecha = new Date(fechaIso)
@@ -84,16 +83,14 @@ export default function ChatPanel({
     handleEnviarMensaje
 }: ChatPanelProps) {
 
-    // 🗓️ ESTADO: SELECTOR DE CITA
     const [fechaCitaInput, setFechaCitaInput] = useState('')
     const [guardandoCita, setGuardandoCita] = useState(false)
 
-    // 👤 ESTADO: EDICIÓN DEL NOMBRE DEL CLIENTE (NEON DB)
     const [editandoNombre, setEditandoNombre] = useState(false)
     const [nuevoNombre, setNuevoNombre] = useState('')
     const [guardandoNombre, setGuardandoNombre] = useState(false)
 
-    // 📦 ESTADOS: COTIZADOR Y GENERADOR SKYDROPS
+    // 📦 ESTADOS: COTIZADOR Y GENERADOR SKYDROPS MULTI-PAQUETERÍA
     const [modalCotizadorAbierto, setModalCotizadorAbierto] = useState(false)
     const [zipCodeDestino, setZipCodeDestino] = useState('')
     const [tipoPreset, setTipoPreset] = useState('controles')
@@ -101,8 +98,18 @@ export default function ChatPanel({
     const [valorDeclarado, setValorDeclarado] = useState('1000')
     const [conSeguro, setConSeguro] = useState(true)
     const [cargandoCotizacion, setCargandoCotizacion] = useState(false)
+    const [tarifasDisponibles, setTarifasDisponibles] = useState<any[]>([])
     const [cotizacionGanadora, setCotizacionGanadora] = useState<any>(null)
     const [generandoGuia, setGenerandoGuia] = useState(false)
+
+    // 🏠 DATOS DE DOMICILIO DEL CLIENTE PARA SKYDROPS PRO V2
+    const [calleNumero, setCalleNumero] = useState('')
+    const [coloniaCliente, setColoniaCliente] = useState('')
+    const [coloniasOpciones, setColoniasOpciones] = useState<string[]>([])
+    const [municipioCliente, setMunicipioCliente] = useState('')
+    const [estadoCliente, setEstadoCliente] = useState('MEX')
+    const [correoCliente, setCorreoCliente] = useState('')
+    const [referenciaCliente, setReferenciaCliente] = useState('')
 
     useEffect(() => {
         if (ticketSeleccionado?.fechaAgendada) {
@@ -120,7 +127,6 @@ export default function ChatPanel({
         }
     }, [ticketSeleccionado])
 
-    // Sincroniza el estado local de nuevoNombre al cambiar de chat
     useEffect(() => {
         if (ticketSeleccionado?.cliente?.nombre) {
             setNuevoNombre(ticketSeleccionado.cliente.nombre)
@@ -129,12 +135,9 @@ export default function ChatPanel({
         }
     }, [ticketSeleccionado, itemSeleccionadoActual])
 
-    // Función para inyectar el nuevo nombre a Neon DB
     const handleGuardarNombre = async () => {
-        // 1. Ampliamos la búsqueda del ID para que funcione tanto en Tickets como en Leads
         const clienteIdActual = ticketSeleccionado?.clienteId || itemSeleccionadoActual?.clienteId || itemSeleccionadoActual?.id
         const ticketIdActual = ticketSeleccionado?.id || itemSeleccionadoActual?.ticketOriginal?.id || itemSeleccionadoActual?.id
-
         const nombreOriginal = ticketSeleccionado?.cliente?.nombre || itemSeleccionadoActual?.nombre || ''
 
         if (!nuevoNombre.trim() || nuevoNombre.trim() === nombreOriginal || !clienteIdActual) {
@@ -149,7 +152,7 @@ export default function ChatPanel({
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    ticketId: ticketIdActual, // 👈 Se agrega para evitar el error 400 Bad Request
+                    ticketId: ticketIdActual,
                     clienteId: clienteIdActual,
                     nuevoNombre: nuevoNombre.trim()
                 })
@@ -157,7 +160,6 @@ export default function ChatPanel({
 
             if (res.ok) {
                 setEditandoNombre(false)
-                // Se dispararán automáticamente los webhooks/swr de la página principal recargando el nombre
             } else {
                 alert('Error al actualizar el nombre del cliente.')
                 setNuevoNombre(nombreOriginal)
@@ -208,6 +210,7 @@ export default function ChatPanel({
 
         setCargandoCotizacion(true)
         setCotizacionGanadora(null)
+        setTarifasDisponibles([])
 
         try {
             const res = await fetch('/api/shipping/quote', {
@@ -224,10 +227,25 @@ export default function ChatPanel({
             const data = await res.json()
 
             if (res.ok && data.success) {
-                if (data.cotizacionMejor) {
+                // Pre-llenar ubicación del cliente detectada por C.P.
+                const ubicacionCliente = sentido === 'entrada' ? data.ubicacionOrigen : data.ubicacionDestino
+                if (ubicacionCliente) {
+                    setEstadoCliente(ubicacionCliente.area_level1 || 'MEX')
+                    setMunicipioCliente(ubicacionCliente.area_level2 || '')
+                    setColoniaCliente(ubicacionCliente.area_level3 || '')
+                    if (Array.isArray(ubicacionCliente.coloniasDisponibles)) {
+                        setColoniasOpciones(ubicacionCliente.coloniasDisponibles)
+                    }
+                }
+
+                if (Array.isArray(data.todasLasTarifas) && data.todasLasTarifas.length > 0) {
+                    setTarifasDisponibles(data.todasLasTarifas)
+                    setCotizacionGanadora(data.cotizacionMejor || data.todasLasTarifas[0])
+                } else if (data.cotizacionMejor) {
+                    setTarifasDisponibles([data.cotizacionMejor])
                     setCotizacionGanadora(data.cotizacionMejor)
                 } else {
-                    alert("No se encontraron paqueterías disponibles para este CP.")
+                    alert("No se encontraron paqueterías a domicilio disponibles para este CP.")
                 }
             } else {
                 alert(`🔴 Error: ${data.error || 'Fallo en cotización'}`)
@@ -239,7 +257,6 @@ export default function ChatPanel({
         }
     }
 
-    // 🚀 FUNCIÓN: GENERAR GUÍA, REGISTRAR EN BD, SHEETS Y DESPACHAR WHATSAPP
     const handleGenerarGuia = async () => {
         const rateId = cotizacionGanadora?.rateId
 
@@ -247,7 +264,10 @@ export default function ChatPanel({
             return alert("No hay una tarifa válida seleccionada para generar la guía.")
         }
 
-        // 🧠 Extracción de datos para trazabilidad y WhatsApp
+        if (!calleNumero.trim() || !referenciaCliente.trim()) {
+            return alert("Por favor completa Calle/Número y Referencia del domicilio del cliente antes de generar la guía.")
+        }
+
         const telefonoLimpio = (
             ticketSeleccionado?.cliente?.telefono ||
             itemSeleccionadoActual?.telefono ||
@@ -256,6 +276,7 @@ export default function ChatPanel({
         ).replace(/\D/g, '')
 
         const nombreCliente = (
+            nuevoNombre ||
             ticketSeleccionado?.cliente?.nombre ||
             itemSeleccionadoActual?.nombre ||
             'Cliente'
@@ -272,9 +293,19 @@ export default function ChatPanel({
                 nombreClienteTel: `${nombreCliente} (${telefonoLimpio})`,
                 sentido: sentido === 'entrada' ? '📥 Recepción' : '📤 Retorno',
                 cpOrigenDestino: sentido === 'entrada' ? `${zipCodeDestino} -> 54850` : `54850 -> ${zipCodeDestino}`,
-                costoGuia: cotizacionGanadora.precio || '51.25',
+                costoGuia: cotizacionGanadora.precio || '0.00',
                 telefono: telefonoLimpio,
-                nombreCliente: nombreCliente
+                nombreCliente,
+                zipCodeDestino,
+                calleNumero,
+                colonia: coloniaCliente,
+                municipio: municipioCliente,
+                estado: estadoCliente,
+                correoCliente,
+                referenciaCliente,
+                tipoPreset,
+                valorDeclarado: conSeguro ? (parseFloat(valorDeclarado) || 500) : 500,
+                conSeguro
             }
 
             const res = await fetch('/api/shipping/label', {
@@ -291,7 +322,7 @@ export default function ChatPanel({
 
             if (data.labelUrl) {
                 window.open(data.labelUrl, '_blank')
-                alert(`¡Guía de ${data.carrierName || 'Paquetexpress'} creada con éxito!\n\nNúmero de rastreo: ${data.trackingNumber}\n\nSe enviaron las instrucciones automáticas a ${nombreCliente} por WhatsApp.`)
+                alert(`¡Guía de ${data.carrierName || cotizacionGanadora.proveedor} creada con éxito!\n\nNúmero de rastreo: ${data.trackingNumber}\n\nSe enviaron las instrucciones automáticas a ${nombreCliente} por WhatsApp.`)
             } else {
                 alert(`¡Guía creada con éxito!\n\nNúmero de rastreo: ${data.trackingNumber}`)
             }
@@ -330,7 +361,6 @@ export default function ChatPanel({
                         {nuevoNombre.slice(0, 2).toUpperCase() || 'WA'}
                     </div>
                     <div>
-                        {/* ✏️ EDICIÓN RÁPIDA DE NOMBRE */}
                         <div className="flex items-center gap-2">
                             {editandoNombre ? (
                                 <div className="flex items-center gap-2">
@@ -414,7 +444,6 @@ export default function ChatPanel({
             {/* 💵 BARRA DE ACCIONES RÁPIDAS */}
             <div className="bg-zinc-950/80 border-b border-zinc-900 px-3 sm:px-4 py-2 flex items-center justify-between text-xs flex-wrap gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
-                    {/* COSTO DE REPARACIÓN */}
                     <div className="flex items-center gap-1">
                         <span className="text-zinc-500 font-bold">$</span>
                         <input
@@ -434,7 +463,6 @@ export default function ChatPanel({
                         )}
                     </div>
 
-                    {/* 📅 SELECTOR MANUAL DE CITA */}
                     {ticketSeleccionado && (
                         <div className="flex items-center gap-1 bg-zinc-900 border border-zinc-800 rounded px-2 py-0.5">
                             <span className="text-emerald-400 font-bold text-[10px]">📅 Cita:</span>
@@ -456,7 +484,6 @@ export default function ChatPanel({
                 </div>
 
                 <div className="flex items-center gap-2">
-                    {/* 📦 BOTON SKYDROPS */}
                     <button
                         onClick={() => setModalCotizadorAbierto(!modalCotizadorAbierto)}
                         className="bg-blue-950/40 hover:bg-blue-900/60 text-blue-400 text-[10px] sm:text-[11px] px-2.5 py-1 rounded border border-blue-900/50 transition-colors font-bold flex items-center gap-1"
@@ -502,12 +529,12 @@ export default function ChatPanel({
                 </div>
             </div>
 
-            {/* 📦 MODAL DESLIZABLE SKYDROPS COTIZADOR */}
+            {/* 📦 MODAL DESLIZABLE SKYDROPS COTIZADOR MULTI-PAQUETERÍA */}
             {modalCotizadorAbierto && (
-                <div className="bg-zinc-900 border-b border-zinc-800 p-3 sm:p-4 text-xs shadow-inner">
+                <div className="bg-zinc-900 border-b border-zinc-800 p-3 sm:p-4 text-xs shadow-inner max-h-[65vh] overflow-y-auto">
                     <div className="flex items-center justify-between mb-3">
                         <h3 className="text-blue-400 font-bold flex items-center gap-1.5">
-                            <span className="text-base">📦</span> Cotizador Skydrops (Paquetexpress)
+                            <span className="text-base">📦</span> Cotizador Skydropx Pro (Tarifas Reales a Domicilio)
                         </h3>
                         <button onClick={() => setModalCotizadorAbierto(false)} className="text-zinc-500 hover:text-zinc-300">❌ Cerrar</button>
                     </div>
@@ -517,7 +544,7 @@ export default function ChatPanel({
                             <label className="block text-[10px] text-zinc-400 mb-1">C.P. Cliente</label>
                             <input
                                 type="text"
-                                placeholder="Ej. 54948"
+                                placeholder="Ej. 55712"
                                 maxLength={5}
                                 value={zipCodeDestino}
                                 onChange={(e) => setZipCodeDestino(e.target.value.replace(/\D/g, ''))}
@@ -542,16 +569,15 @@ export default function ChatPanel({
                             <select
                                 value={tipoPreset}
                                 onChange={(e) => setTipoPreset(e.target.value)}
-                                className="w-40 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5 text-white outline-none focus:border-blue-500 font-mono"
+                                className="w-44 bg-zinc-950 border border-zinc-800 rounded px-2 py-1.5 text-white outline-none focus:border-blue-500 font-mono"
                             >
-                                <option value="controles">🎮 1 a 3 Controles</option>
-                                <option value="consolas_chicas">🕹️ Consola Chica (Switch/Xbox 360)</option>
-                                <option value="consolas_grandes">🖥️ Consola Grande (PS5/Series X)</option>
-                                <option value="laptops">💻 Laptop / PC</option>
+                                <option value="controles">🎮 1 a 2 Controles (1kg)</option>
+                                <option value="consolas_chicas">🕹️ PS4 / Switch / Xbox S (4kg)</option>
+                                <option value="consolas_grandes">🖥️ PS5 / Series X (5.5kg)</option>
+                                <option value="laptops">💻 Laptop / PC (3.5kg)</option>
                             </select>
                         </div>
 
-                        {/* 🛡️ VALOR DECLARADO & SEGURO */}
                         <div>
                             <label className="block text-[10px] text-zinc-400 mb-1">Valor Declarado ($)</label>
                             <input
@@ -572,7 +598,7 @@ export default function ChatPanel({
                                 className="accent-blue-500 cursor-pointer"
                             />
                             <label htmlFor="checkSeguro" className="text-[10px] text-zinc-300 cursor-pointer font-bold">
-                                🛡️ Seguro SOS
+                                🛡️ Seguro
                             </label>
                         </div>
 
@@ -585,39 +611,116 @@ export default function ChatPanel({
                         </button>
                     </div>
 
-                    {/* RESULTADO DE LA COTIZACION */}
+                    {/* SELECTOR DE PAQUETERÍAS + DATOS DE DOMICILIO DEL CLIENTE */}
                     {cotizacionGanadora && (
-                        <div className="mt-4 p-3 bg-blue-950/20 border border-blue-900/50 rounded-lg flex items-center justify-between flex-wrap gap-2">
-                            <div>
-                                <p className="text-blue-400 font-bold uppercase">{cotizacionGanadora.proveedor}</p>
-                                <p className="text-zinc-400 text-[10px]">
-                                    {cotizacionGanadora.servicio} · Entrega estim. {cotizacionGanadora.diasEstimados} días hábiles
-                                    <span className="ml-2 font-mono text-emerald-400 font-bold">
-                                        [{sentido === 'entrada' ? '📥 Recepción' : '📤 Retorno'}]
-                                    </span>
+                        <div className="mt-4 space-y-3">
+                            {/* Lista de paqueterías a domicilio disponibles */}
+                            {tarifasDisponibles.length > 1 && (
+                                <div>
+                                    <label className="block text-[10px] text-zinc-400 mb-1 font-mono">
+                                        Elige Paquetería ({tarifasDisponibles.length} opciones a domicilio):
+                                    </label>
+                                    <select
+                                        value={cotizacionGanadora.rateId}
+                                        onChange={(e) => {
+                                            const sel = tarifasDisponibles.find(t => t.rateId === e.target.value)
+                                            if (sel) setCotizacionGanadora(sel)
+                                        }}
+                                        className="w-full bg-zinc-950 border border-blue-800/60 rounded px-2.5 py-1.5 text-white font-mono text-xs outline-none"
+                                    >
+                                        {tarifasDisponibles.map((t: any) => (
+                                            <option key={t.rateId} value={t.rateId}>
+                                                {t.proveedor} — {t.servicio} (${t.precio} MXN · {t.diasEstimados} días)
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
+
+                            {/* Formulario compacto de dirección del cliente (obligatorio en Skydropx Pro v2) */}
+                            <div className="p-3 bg-zinc-950/90 border border-zinc-800 rounded-lg space-y-2">
+                                <p className="text-[10px] font-mono text-amber-400 font-bold uppercase">
+                                    🏠 Datos del Domicilio del Cliente (Requeridos por Skydropx)
                                 </p>
-                                {cotizacionGanadora.costoSeguro && parseFloat(cotizacionGanadora.costoSeguro) > 0 && (
-                                    <p className="text-[9px] text-zinc-400 font-mono mt-0.5">
-                                        Flete base: ${cotizacionGanadora.precioFleteBase || '51.25'} | Seguro SOS: ${cotizacionGanadora.costoSeguro} MXN
-                                    </p>
-                                )}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <input
+                                        type="text"
+                                        placeholder="Calle y número exterior/interior *"
+                                        value={calleNumero}
+                                        onChange={(e) => setCalleNumero(e.target.value)}
+                                        className="bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                    />
+                                    {coloniasOpciones.length > 1 ? (
+                                        <select
+                                            value={coloniaCliente}
+                                            onChange={(e) => setColoniaCliente(e.target.value)}
+                                            className="bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                        >
+                                            {coloniasOpciones.map((col, idx) => (
+                                                <option key={idx} value={col}>{col}</option>
+                                            ))}
+                                        </select>
+                                    ) : (
+                                        <input
+                                            type="text"
+                                            placeholder="Colonia *"
+                                            value={coloniaCliente}
+                                            onChange={(e) => setColoniaCliente(e.target.value)}
+                                            className="bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                        />
+                                    )}
+                                    <input
+                                        type="text"
+                                        placeholder="Municipio / Alcaldía"
+                                        value={municipioCliente}
+                                        onChange={(e) => setMunicipioCliente(e.target.value)}
+                                        className="bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                    />
+                                    <input
+                                        type="text"
+                                        placeholder="Referencia / Entre calles *"
+                                        value={referenciaCliente}
+                                        onChange={(e) => setReferenciaCliente(e.target.value)}
+                                        className="bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                    />
+                                    <input
+                                        type="email"
+                                        placeholder="Correo del cliente (opcional)"
+                                        value={correoCliente}
+                                        onChange={(e) => setCorreoCliente(e.target.value)}
+                                        className="sm:col-span-2 bg-zinc-900 border border-zinc-800 rounded px-2.5 py-1.5 text-white text-xs outline-none focus:border-emerald-500"
+                                    />
+                                </div>
                             </div>
-                            <div className="text-right">
-                                <p className="text-lg font-bold text-white font-mono">${cotizacionGanadora.precio} <span className="text-[10px] text-zinc-500">MXN</span></p>
-                                <button
-                                    onClick={handleGenerarGuia}
-                                    disabled={generandoGuia}
-                                    className="mt-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-zinc-700 text-white border border-emerald-500 px-3 py-1 rounded text-[10px] font-bold transition-colors cursor-pointer disabled:cursor-not-allowed shadow-sm"
-                                >
-                                    {generandoGuia ? '⏳ Generando Guía...' : '📄 Generar y Enviar Guía'}
-                                </button>
+
+                            {/* Tarjeta final de emisión */}
+                            <div className="p-3 bg-blue-950/20 border border-blue-900/50 rounded-lg flex items-center justify-between flex-wrap gap-2">
+                                <div>
+                                    <p className="text-blue-400 font-bold uppercase">{cotizacionGanadora.proveedor}</p>
+                                    <p className="text-zinc-400 text-[10px]">
+                                        {cotizacionGanadora.servicio} · Entrega estim. {cotizacionGanadora.diasEstimados} días hábiles
+                                        <span className="ml-2 font-mono text-emerald-400 font-bold">
+                                            [{sentido === 'entrada' ? '📥 Recepción' : '📤 Retorno'}]
+                                        </span>
+                                    </p>
+                                </div>
+                                <div className="text-right">
+                                    <p className="text-lg font-bold text-white font-mono">${cotizacionGanadora.precio} <span className="text-[10px] text-zinc-500">MXN</span></p>
+                                    <button
+                                        onClick={handleGenerarGuia}
+                                        disabled={generandoGuia}
+                                        className="mt-1 bg-emerald-600 hover:bg-emerald-500 disabled:bg-zinc-700 text-white border border-emerald-500 px-3 py-1.5 rounded text-[10px] font-bold transition-colors cursor-pointer disabled:cursor-not-allowed shadow-sm"
+                                    >
+                                        {generandoGuia ? '⏳ Generando Guía...' : '📄 Generar y Enviar Guía'}
+                                    </button>
+                                </div>
                             </div>
                         </div>
                     )}
                 </div>
             )}
 
-            {/* 💬 HISTORIAL DE MENSAJES CON FECHA INTELIGENTE */}
+            {/* 💬 HISTORIAL DE MENSAJES */}
             <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 text-xs bg-zinc-950/50 bg-cover bg-center">
                 {cargandoHistorial ? (
                     <p className="text-zinc-500 text-center py-8 font-mono">Sincronizando chat...</p>

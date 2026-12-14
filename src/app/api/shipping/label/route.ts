@@ -1,72 +1,16 @@
 import { NextResponse } from 'next/server'
-import { google } from 'googleapis'
-import { prisma } from '../../../../lib/prisma'
-import { enviarMensajeWhatsApp } from '../../../../lib/whatsapp'
 
 export const dynamic = 'force-dynamic'
 
 const CLIENT_ID = process.env.SKYDROPS_CLIENT_ID || ''
 const CLIENT_SECRET = process.env.SKYDROPS_CLIENT_SECRET || ''
+const ORIGIN_CP = process.env.SKYDROPS_ORIGIN_CP || '54850'
 
-// Configuración de credenciales de Google Sheets
-const GOOGLE_SPREADSHEET_ID = process.env.GOOGLE_SPREADSHEET_ID || ''
-const GOOGLE_CLIENT_EMAIL = process.env.GOOGLE_CLIENT_EMAIL || ''
-const GOOGLE_PRIVATE_KEY = (process.env.GOOGLE_PRIVATE_KEY || '').replace(/\\n/g, '\n')
-
-async function registrarEnGoogleSheets(datosGuia: {
-    folioTicket: string
-    nombreClienteTel: string
-    sentido: string
-    cpOrigenDestino: string
-    paqueteriaServicio: string
-    trackingNumber: string
-    costoGuia: string
-    labelUrl: string
-}) {
-    try {
-        if (!GOOGLE_SPREADSHEET_ID || !GOOGLE_CLIENT_EMAIL || !GOOGLE_PRIVATE_KEY) {
-            console.warn('⚠️ [GOOGLE SHEETS]: Faltan variables de entorno para registrar en Sheets.')
-            return
-        }
-
-        const auth = new google.auth.JWT({
-            email: GOOGLE_CLIENT_EMAIL,
-            key: GOOGLE_PRIVATE_KEY,
-            scopes: ['https://www.googleapis.com/auth/spreadsheets']
-        })
-
-        const sheets = google.sheets({ version: 'v4', auth })
-
-        const fechaEmision = new Date().toLocaleString('es-MX', {
-            timeZone: 'America/Mexico_City',
-            dateStyle: 'short',
-            timeStyle: 'medium'
-        })
-
-        const values = [[
-            fechaEmision,                                        // A: Fecha / Hora de Emisión
-            datosGuia.folioTicket || 'N/A',                      // B: Folio / Ticket ID
-            datosGuia.nombreClienteTel || 'N/A',                 // C: Nombre Cliente / Teléfono
-            datosGuia.sentido || '📥 Recepción',                  // D: Sentido
-            datosGuia.cpOrigenDestino || 'N/A',                  // E: C.P. Origen -> C.P. Destino
-            datosGuia.paqueteriaServicio || 'Paquetería',        // F: Paquetería / Servicio
-            datosGuia.trackingNumber || 'N/A',                   // G: Número de Rastreo
-            `$${datosGuia.costoGuia} MXN`,                       // H: Costo Real de la Guía
-            datosGuia.labelUrl || 'N/A',                         // I: Enlace al PDF
-            'Creada'                                             // J: Estatus Logístico
-        ]]
-
-        await sheets.spreadsheets.values.append({
-            spreadsheetId: GOOGLE_SPREADSHEET_ID,
-            range: 'Logistica!A:J',
-            valueInputOption: 'USER_ENTERED',
-            requestBody: { values }
-        })
-
-        console.log('📊 [GOOGLE SHEETS]: Guía registrada con éxito en la pestaña Logística.')
-    } catch (error: any) {
-        console.error('🔴 [GOOGLE SHEETS ERROR]:', error.message)
-    }
+const PRESETS_PAQUETE: Record<string, { length: number; width: number; height: number; weight: number }> = {
+    controles: { length: 25, width: 20, height: 12, weight: 1.0 },
+    consolas_chicas: { length: 38, width: 35, height: 14, weight: 4.0 },
+    consolas_grandes: { length: 45, width: 35, height: 25, weight: 5.5 },
+    laptops: { length: 45, width: 35, height: 15, weight: 3.5 }
 }
 
 async function obtenerBearerToken() {
@@ -82,153 +26,238 @@ async function obtenerBearerToken() {
             client_secret: CLIENT_SECRET.trim()
         })
     })
-
-    if (!response.ok) {
-        const errText = await response.text()
-        throw new Error(`Autenticación Skydropx fallida: ${errText}`)
-    }
-
     const data = await response.json()
     return data.access_token
 }
+
+async function obtenerUbicacionCompleta(zipCode: string, token: string) {
+    try {
+        const res = await fetch(`https://api-pro.skydropx.com/api/v1/zip_codes?zip_code=${zipCode}`, {
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Accept': 'application/json'
+            }
+        })
+        if (res.ok) {
+            const data = await res.json()
+            const list = Array.isArray(data) ? data : (data.zip_codes || data.data || [])
+            if (list.length > 0) {
+                const item = list[0]
+                let coloniaValida = 'Centro'
+                const coloniasLista: string[] = []
+                if (item.colonies && Array.isArray(item.colonies) && item.colonies.length > 0) {
+                    coloniaValida = item.colonies[0]
+                    coloniasLista.push(...item.colonies)
+                } else if (item.neighborhood) {
+                    coloniaValida = item.neighborhood
+                    coloniasLista.push(item.neighborhood)
+                }
+                return {
+                    country_code: 'MX',
+                    postal_code: String(zipCode),
+                    area_level1: item.state || item.state_code || 'MEX',
+                    area_level2: item.municipality || item.city || 'Cuautitlán',
+                    area_level3: coloniaValida,
+                    coloniasDisponibles: coloniasLista
+                }
+            }
+        }
+    } catch (e) { }
+    return {
+        country_code: 'MX',
+        postal_code: String(zipCode),
+        area_level1: 'MEX',
+        area_level2: 'Cuautitlán',
+        area_level3: 'Centro',
+        coloniasDisponibles: ['Centro']
+    }
+}
+
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 export async function POST(request: Request) {
     try {
         const body = await request.json()
         const {
-            rateId,
-            folioTicket = '',
-            nombreClienteTel = '',
-            sentido = '📥 Recepción',
-            cpOrigenDestino = '',
-            costoGuia = '0.00',
-            telefono = '',
-            nombreCliente = ''
+            zipCodeDestino,
+            tipoPreset = 'controles',
+            sentido = 'entrada'
         } = body
 
-        if (!rateId) {
-            return NextResponse.json({ error: 'Se requiere el rateId de la cotización' }, { status: 400 })
+        const rawValor = body.valorDeclarado ??
+            body.declaredValue ??
+            body.valor_declarado ??
+            body.declared_value ??
+            body.seguroValor ??
+            0
+
+        let cleanValorDeclarado = 0
+        if (typeof rawValor === 'number') {
+            cleanValorDeclarado = rawValor
+        } else if (typeof rawValor === 'string') {
+            const soloNumeros = rawValor.replace(/[^0-9.]/g, '')
+            cleanValorDeclarado = parseFloat(soloNumeros) || 0
         }
 
+        const rawConSeguro = body.conSeguro ?? body.seguro ?? body.insurance
+        const conSeguro = rawConSeguro !== undefined
+            ? Boolean(rawConSeguro)
+            : (cleanValorDeclarado > 0)
+
+        const cleanClienteCP = String(zipCodeDestino || '').replace(/\D/g, '').trim()
+        const cleanTallerCP = String(ORIGIN_CP || '54850').replace(/\D/g, '').trim()
+
+        const cleanOrigen = sentido === 'entrada' ? cleanClienteCP : cleanTallerCP
+        const cleanDestino = sentido === 'entrada' ? cleanTallerCP : cleanClienteCP
+
+        if (cleanOrigen.length !== 5 || cleanDestino.length !== 5) {
+            return NextResponse.json({
+                error: 'Tanto el C.P. de origen como el de destino deben tener 5 dígitos válidos.'
+            }, { status: 400 })
+        }
+
+        const dims = PRESETS_PAQUETE[tipoPreset] || PRESETS_PAQUETE.controles
         const bearerToken = await obtenerBearerToken()
 
-        // ✅ ENDPOINT OFICIAL SKYDROPX PRO V2: /api/v1/shipments
-        const resShipment = await fetch('https://api-pro.skydropx.com/api/v1/shipments', {
+        const addressFrom = await obtenerUbicacionCompleta(cleanOrigen, bearerToken)
+        const addressTo = await obtenerUbicacionCompleta(cleanDestino, bearerToken)
+
+        const skydropxPayload: any = {
+            quotation: {
+                zip_code_from: cleanOrigen,
+                zip_code_to: cleanDestino,
+                address_from: {
+                    country_code: addressFrom.country_code,
+                    postal_code: addressFrom.postal_code,
+                    area_level1: addressFrom.area_level1,
+                    area_level2: addressFrom.area_level2,
+                    area_level3: addressFrom.area_level3
+                },
+                address_to: {
+                    country_code: addressTo.country_code,
+                    postal_code: addressTo.postal_code,
+                    area_level1: addressTo.area_level1,
+                    area_level2: addressTo.area_level2,
+                    area_level3: addressTo.area_level3
+                },
+                parcel: {
+                    length: Number(dims.length),
+                    width: Number(dims.width),
+                    height: Number(dims.height),
+                    weight: Number(dims.weight),
+                    distance_unit: "cm",
+                    mass_unit: "kg"
+                }
+            }
+        }
+
+        if (conSeguro && cleanValorDeclarado > 0) {
+            skydropxPayload.quotation.insurance = true
+            skydropxPayload.quotation.consignment_note_details = {
+                declared_value: cleanValorDeclarado,
+                currency: "MXN"
+            }
+            skydropxPayload.quotation.declared_value = cleanValorDeclarado
+            skydropxPayload.quotation.parcel.declared_value = cleanValorDeclarado
+        }
+
+        const resSkydropx = await fetch('https://api-pro.skydropx.com/api/v1/quotations', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${bearerToken}`,
                 'Content-Type': 'application/json',
                 'Accept': 'application/json'
             },
-            body: JSON.stringify({
-                shipment: {
-                    rate_id: rateId,
-                    printing_format: 'standard'
+            body: JSON.stringify(skydropxPayload)
+        })
+
+        let dataResult = await resSkydropx.json()
+        let quotationId = dataResult.id || dataResult.data?.id
+
+        let listaTarifas: any[] = []
+        if (dataResult.included) listaTarifas = dataResult.included
+        else if (dataResult.rates) listaTarifas = dataResult.rates
+        else if (dataResult.data) listaTarifas = dataResult.data
+        else if (Array.isArray(dataResult)) listaTarifas = dataResult
+
+        // Polling breve para que respondan todas las paqueterías (Paquetexpress, Estafeta, FedEx, DHL, etc.)
+        if (quotationId) {
+            await delay(1800)
+            const resPolling = await fetch(`https://api-pro.skydropx.com/api/v1/quotations/${quotationId}`, {
+                method: 'GET',
+                headers: {
+                    'Authorization': `Bearer ${bearerToken}`,
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json'
                 }
             })
-        })
 
-        if (!resShipment.ok) {
-            const errText = await resShipment.text()
-            return NextResponse.json(
-                { error: `Skydropx (${resShipment.status}): ${errText}` },
-                { status: 400 }
-            )
-        }
-
-        const shipmentData = await resShipment.json()
-        const attr = shipmentData.data?.attributes || shipmentData.attributes || shipmentData
-        const includedPackages = Array.isArray(shipmentData.included)
-            ? shipmentData.included.find((item: any) => item.type === 'package' || item.attributes?.tracking_number)?.attributes
-            : null
-
-        const trackingNumber =
-            attr.master_tracking_number ||
-            attr.tracking_number ||
-            includedPackages?.tracking_number ||
-            shipmentData.data?.id ||
-            'N/A'
-
-        const labelUrl =
-            attr.label_url ||
-            includedPackages?.label_url ||
-            attr.pdf_url ||
-            (Array.isArray(attr.label_urls) ? attr.label_urls[0] : null)
-
-        const carrierName =
-            attr.carrier_name ||
-            attr.provider_name ||
-            includedPackages?.carrier_name ||
-            'Paquetería'
-
-        const serviceLevel =
-            attr.service_level_name ||
-            includedPackages?.service_level_name ||
-            'Estándar'
-
-        // 🚀 REGISTRO AUTOMÁTICO EN GOOGLE SHEETS CON TARIFA REAL
-        await registrarEnGoogleSheets({
-            folioTicket,
-            nombreClienteTel,
-            sentido,
-            cpOrigenDestino,
-            paqueteriaServicio: `${carrierName} - ${serviceLevel}`,
-            trackingNumber,
-            costoGuia,
-            labelUrl
-        })
-
-        // 📲 ENVÍO AUTOMÁTICO DE WHATSAPP AL CLIENTE
-        if (telefono && sentido.includes('Recepción')) {
-            const mensajeWhatsApp = `📦 *¡Tu guía de envío está lista!* 🎮\n\n` +
-                `Hola, *${nombreCliente || nombreClienteTel.split(' ')[0] || 'Cliente'}*. Te compartimos los detalles de tu guía *${carrierName}* (Orden *${folioTicket || 'SOL'}*):\n` +
-                `• *No. de Guía:* \`${trackingNumber}\`\n` +
-                (labelUrl ? `• *Descarga tu guía PDF aquí:* ${labelUrl}\n\n` : `\n`) +
-                `🚚 *MODALIDADES DE ENTREGA:*\n` +
-                `1️⃣ *Recolección en domicilio:* En horario comercial abierto (9:00 AM a 6:30 PM). Te sugerimos tener el paquete listo y estar al pendiente del celular.\n` +
-                `2️⃣ *Entrega en sucursal:* Si prefieres no esperar al recolector, puedes llevar tu paquete directamente a la oficina de *${carrierName}* más cercana con la guía impresa y pegada.\n\n` +
-                `📋 *PASOS DE EMBALAJE:*\n` +
-                `• Retira cualquier juego o disco de la bandeja.\n` +
-                `• Envuelve el equipo con plástico burbuja o material acolchonado.\n` +
-                `• Colócalo en una caja rígida donde no se mueva y sella en forma de "H" con cinta gruesa.\n` +
-                `• Pega la guía impresa en la parte superior sin tapar el código de barras.\n` +
-                `• *(Recuerda que por bioseguridad del laboratorio no se reciben equipos con plaga de insectos).* \n\n` +
-                `¡Quedamos al pendiente del trayecto de tu equipo! 🔬🛠️`
-
-            await enviarMensajeWhatsApp(telefono, mensajeWhatsApp)
-
-            const tel10 = telefono.replace(/\D/g, '').slice(-10)
-            const clienteDb = await prisma.cliente.findFirst({
-                where: { telefono: { endsWith: tel10 } }
-            })
-
-            if (clienteDb) {
-                await prisma.mensaje.create({
-                    data: {
-                        texto: mensajeWhatsApp,
-                        origen: 'BOT',
-                        clienteId: clienteDb.id
-                    }
-                })
-
-                await prisma.ticket.updateMany({
-                    where: { clienteId: clienteDb.id, estado: { notIn: ['ENTREGADO', 'RECHAZADO'] } },
-                    data: {
-                        notasInternas: `[GUIA GENERADA] Tracking: ${trackingNumber} | Costo real: $${costoGuia} | URL: ${labelUrl}`
-                    }
-                })
+            if (resPolling.ok) {
+                const dataPolling = await resPolling.json()
+                if (dataPolling.included) listaTarifas = dataPolling.included
+                else if (dataPolling.rates) listaTarifas = dataPolling.rates
+                else if (dataPolling.data) listaTarifas = dataPolling.data
             }
         }
 
+        // Filtramos tarifas exitosas Y excluimos modalidades solo en sucursal (office_delivery_only)
+        const tarifasNormalizadas = listaTarifas
+            .filter((item: any) => {
+                if (!item || item.success !== true) return false
+                const a = item.attributes || item
+                const soloSucursal = Boolean(a.office_delivery_only) ||
+                    String(a.provider_service_name || a.service_level_name || '').toLowerCase().includes('ocurre')
+                return !soloSucursal
+            })
+            .map((item: any) => {
+                const a = item.attributes || item
+
+                const proveedor = a.provider_name || a.provider_display_name || a.provider || 'PAQUETERÍA'
+                const servicio = a.provider_service_name || a.service_level_name || 'Estándar'
+
+                const precioRaw = a.total ?? a.total_pricing ?? a.amount ?? 0
+                const precioNum = parseFloat(String(precioRaw)) || 0
+                const dias = a.days ?? a.estimated_days ?? 3
+                const seguroNum = parseFloat(String(a.insurance_price ?? a.insurance_fee ?? a.insurance_cost ?? 0)) || 0
+
+                return {
+                    rateId: item.id || a.id || 'N/A',
+                    proveedor: String(proveedor).toUpperCase(),
+                    servicio: String(servicio),
+                    precio: precioNum.toFixed(2),
+                    precioNum,
+                    precioFleteBase: (precioNum - seguroNum).toFixed(2),
+                    costoSeguro: seguroNum > 0 ? seguroNum.toFixed(2) : '0.00',
+                    seguroNum,
+                    diasEstimados: Number(dias) || 3
+                }
+            })
+            .filter(t => t.precioNum > 0)
+            .sort((a, b) => a.precioNum - b.precioNum)
+
+        if (tarifasNormalizadas.length === 0) {
+            return NextResponse.json({
+                error: `SKYDROPS: No se encontraron tarifas a domicilio disponibles para este CP.`
+            }, { status: 400 })
+        }
+
+        const tarifaGanadora = tarifasNormalizadas[0]
+
         return NextResponse.json({
             success: true,
-            trackingNumber,
-            labelUrl,
-            carrierName
+            quotationId,
+            presetAplicado: tipoPreset,
+            dimensiones: dims,
+            ubicacionOrigen: addressFrom,
+            ubicacionDestino: addressTo,
+            valorDeclarado: cleanValorDeclarado,
+            conSeguro: Boolean(conSeguro && cleanValorDeclarado > 0),
+            cotizacionMejor: tarifaGanadora,
+            todasLasTarifas: tarifasNormalizadas
         })
 
     } catch (error: any) {
-        console.error('🔴 [CRITICAL LABEL ERROR]:', error.message)
+        console.error('🔴 [CRITICAL QUOTE ERROR]:', error.message)
         return NextResponse.json({ error: error.message }, { status: 500 })
     }
 }
