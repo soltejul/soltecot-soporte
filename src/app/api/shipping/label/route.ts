@@ -37,25 +37,23 @@ async function registrarEnGoogleSheets(datosGuia: {
 
         const sheets = google.sheets({ version: 'v4', auth })
 
-        // Fecha y hora formateadas para CDMX
         const fechaEmision = new Date().toLocaleString('es-MX', {
             timeZone: 'America/Mexico_City',
             dateStyle: 'short',
             timeStyle: 'medium'
         })
 
-        // Fila correspondiente a las columnas A-J
         const values = [[
-            fechaEmision,                            // A: Fecha / Hora de Emisión
-            datosGuia.folioTicket || 'N/A',          // B: Folio / Ticket ID
-            datosGuia.nombreClienteTel || 'N/A',     // C: Nombre Cliente / Teléfono
-            datosGuia.sentido || '📥 Recepción',      // D: Sentido
-            datosGuia.cpOrigenDestino || 'N/A',       // E: C.P. Origen -> C.P. Destino
-            datosGuia.paqueteriaServicio || 'Paquetexpress', // F: Paquetería / Servicio
-            datosGuia.trackingNumber || 'N/A',       // G: Número de Rastreo
-            `$${datosGuia.costoGuia} MXN`,           // H: Costo de la Guía
-            datosGuia.labelUrl || 'N/A',             // I: Enlace al PDF
-            'Creada'                                 // J: Estatus Logístico
+            fechaEmision,                                        // A: Fecha / Hora de Emisión
+            datosGuia.folioTicket || 'N/A',                      // B: Folio / Ticket ID
+            datosGuia.nombreClienteTel || 'N/A',                 // C: Nombre Cliente / Teléfono
+            datosGuia.sentido || '📥 Recepción',                  // D: Sentido
+            datosGuia.cpOrigenDestino || 'N/A',                  // E: C.P. Origen -> C.P. Destino
+            datosGuia.paqueteriaServicio || 'Paquetería',        // F: Paquetería / Servicio
+            datosGuia.trackingNumber || 'N/A',                   // G: Número de Rastreo
+            `$${datosGuia.costoGuia} MXN`,                       // H: Costo Real de la Guía
+            datosGuia.labelUrl || 'N/A',                         // I: Enlace al PDF
+            'Creada'                                             // J: Estatus Logístico
         ]]
 
         await sheets.spreadsheets.values.append({
@@ -74,7 +72,10 @@ async function registrarEnGoogleSheets(datosGuia: {
 async function obtenerBearerToken() {
     const response = await fetch('https://api-pro.skydropx.com/api/v1/oauth/token', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        },
         body: JSON.stringify({
             grant_type: 'client_credentials',
             client_id: CLIENT_ID.trim(),
@@ -84,7 +85,7 @@ async function obtenerBearerToken() {
 
     if (!response.ok) {
         const errText = await response.text()
-        throw new Error(`Autenticación Skydrops fallida: ${errText}`)
+        throw new Error(`Autenticación Skydropx fallida: ${errText}`)
     }
 
     const data = await response.json()
@@ -100,8 +101,7 @@ export async function POST(request: Request) {
             nombreClienteTel = '',
             sentido = '📥 Recepción',
             cpOrigenDestino = '',
-            costoGuia = '51.25',
-            // 📞 Parámetros requeridos para WhatsApp y Prisma
+            costoGuia = '0.00',
             telefono = '',
             nombreCliente = ''
         } = body
@@ -112,60 +112,91 @@ export async function POST(request: Request) {
 
         const bearerToken = await obtenerBearerToken()
 
-        const resLabel = await fetch('https://api-pro.skydropx.com/api/v1/labels', {
+        // ✅ ENDPOINT OFICIAL SKYDROPX PRO V2: /api/v1/shipments
+        const resShipment = await fetch('https://api-pro.skydropx.com/api/v1/shipments', {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${bearerToken}`,
-                'Content-Type': 'application/json'
+                'Content-Type': 'application/json',
+                'Accept': 'application/json'
             },
-            body: JSON.stringify({ rate_id: rateId })
+            body: JSON.stringify({
+                shipment: {
+                    rate_id: rateId,
+                    printing_format: 'standard'
+                }
+            })
         })
 
-        if (!resLabel.ok) {
-            const errText = await resLabel.text()
-            return NextResponse.json({ error: `Skydrops (${resLabel.status}): ${errText}` }, { status: 400 })
+        if (!resShipment.ok) {
+            const errText = await resShipment.text()
+            return NextResponse.json(
+                { error: `Skydropx (${resShipment.status}): ${errText}` },
+                { status: 400 }
+            )
         }
 
-        const labelData = await resLabel.json()
-        const attr = labelData.data?.attributes || labelData.attributes || labelData
+        const shipmentData = await resShipment.json()
+        const attr = shipmentData.data?.attributes || shipmentData.attributes || shipmentData
+        const includedPackages = Array.isArray(shipmentData.included)
+            ? shipmentData.included.find((item: any) => item.type === 'package' || item.attributes?.tracking_number)?.attributes
+            : null
 
-        const trackingNumber = attr.tracking_number || labelData.id || 'N/A'
-        const labelUrl = attr.label_url || attr.pdf_url || attr.url || (Array.isArray(attr.label_urls) ? attr.label_urls[0] : null)
-        const carrierName = attr.carrier_name || attr.provider_name || 'Paquetexpress'
+        const trackingNumber =
+            attr.master_tracking_number ||
+            attr.tracking_number ||
+            includedPackages?.tracking_number ||
+            shipmentData.data?.id ||
+            'N/A'
 
-        // 🚀 REGISTRO AUTOMÁTICO EN GOOGLE SHEETS
+        const labelUrl =
+            attr.label_url ||
+            includedPackages?.label_url ||
+            attr.pdf_url ||
+            (Array.isArray(attr.label_urls) ? attr.label_urls[0] : null)
+
+        const carrierName =
+            attr.carrier_name ||
+            attr.provider_name ||
+            includedPackages?.carrier_name ||
+            'Paquetería'
+
+        const serviceLevel =
+            attr.service_level_name ||
+            includedPackages?.service_level_name ||
+            'Estándar'
+
+        // 🚀 REGISTRO AUTOMÁTICO EN GOOGLE SHEETS CON TARIFA REAL
         await registrarEnGoogleSheets({
             folioTicket,
             nombreClienteTel,
             sentido,
             cpOrigenDestino,
-            paqueteriaServicio: `${carrierName} - ${attr.service_level_name || 'Express'}`,
+            paqueteriaServicio: `${carrierName} - ${serviceLevel}`,
             trackingNumber,
             costoGuia,
             labelUrl
         })
 
         // 📲 ENVÍO AUTOMÁTICO DE WHATSAPP AL CLIENTE
-        // Validamos que haya teléfono y que el sentido sea Recepción para enviar instrucciones de empaque
         if (telefono && sentido.includes('Recepción')) {
             const mensajeWhatsApp = `📦 *¡Tu guía de envío está lista!* 🎮\n\n` +
-                `Hola, *${nombreCliente || nombreClienteTel.split(' ')[0] || 'Cliente'}*. Te compartimos los detalles de tu guía Paquetexpress (Orden *${folioTicket || 'SOL'}*):\n` +
+                `Hola, *${nombreCliente || nombreClienteTel.split(' ')[0] || 'Cliente'}*. Te compartimos los detalles de tu guía *${carrierName}* (Orden *${folioTicket || 'SOL'}*):\n` +
                 `• *No. de Guía:* \`${trackingNumber}\`\n` +
                 (labelUrl ? `• *Descarga tu guía PDF aquí:* ${labelUrl}\n\n` : `\n`) +
                 `🚚 *MODALIDADES DE ENTREGA:*\n` +
                 `1️⃣ *Recolección en domicilio:* En horario comercial abierto (9:00 AM a 6:30 PM). Te sugerimos tener el paquete listo y estar al pendiente del celular.\n` +
-                `2️⃣ *Entrega en sucursal Paquetexpress:* Si prefieres no esperar al recolector, puedes llevar tu paquete directamente a la oficina de Paquetexpress más cercana a tu domicilio con la guía impresa y pegada.\n\n` +
+                `2️⃣ *Entrega en sucursal:* Si prefieres no esperar al recolector, puedes llevar tu paquete directamente a la oficina de *${carrierName}* más cercana con la guía impresa y pegada.\n\n` +
                 `📋 *PASOS DE EMBALAJE:*\n` +
                 `• Retira cualquier juego o disco de la bandeja.\n` +
-                `• Envuelve la consola con plástico burbuja o material acolchonado.\n` +
-                `• Colócala en una caja rígida donde no se mueva y sella en forma de "H" con cinta canela o gruesa.\n` +
-                `• Pega la guía impresa en la parte superior sin tapar el código de barras.\n\n` +
+                `• Envuelve el equipo con plástico burbuja o material acolchonado.\n` +
+                `• Colócalo en una caja rígida donde no se mueva y sella en forma de "H" con cinta gruesa.\n` +
+                `• Pega la guía impresa en la parte superior sin tapar el código de barras.\n` +
+                `• *(Recuerda que por bioseguridad del laboratorio no se reciben equipos con plaga de insectos).* \n\n` +
                 `¡Quedamos al pendiente del trayecto de tu equipo! 🔬🛠️`
 
-            // Despachar el mensaje
             await enviarMensajeWhatsApp(telefono, mensajeWhatsApp)
 
-            // Registrar el mensaje en Neon DB para que aparezca en el Chat del Dashboard
             const tel10 = telefono.replace(/\D/g, '').slice(-10)
             const clienteDb = await prisma.cliente.findFirst({
                 where: { telefono: { endsWith: tel10 } }
@@ -180,11 +211,10 @@ export async function POST(request: Request) {
                     }
                 })
 
-                // Actualizar notas internas del ticket para incrustar el tracking automáticamente
                 await prisma.ticket.updateMany({
                     where: { clienteId: clienteDb.id, estado: { notIn: ['ENTREGADO', 'RECHAZADO'] } },
                     data: {
-                        notasInternas: `[GUIA GENERADA] Tracking: ${trackingNumber} | URL: ${labelUrl}`
+                        notasInternas: `[GUIA GENERADA] Tracking: ${trackingNumber} | Costo real: $${costoGuia} | URL: ${labelUrl}`
                     }
                 })
             }

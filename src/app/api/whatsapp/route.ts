@@ -26,6 +26,59 @@ const PHONE_NUMBER_ID = (
     process.env.META_PHONE_NUMBER_ID
 )?.trim()
 
+// Duración estándar de recepción en caseta: 15 minutos
+const DURACION_CITA_MINUTOS = 15
+
+const SLOTS_LUNES_JUEVES = [
+    { hhmm: '19:00', etiqueta: '7:00 PM' },
+    { hhmm: '19:15', etiqueta: '7:15 PM' },
+    { hhmm: '19:30', etiqueta: '7:30 PM' },
+    { hhmm: '19:45', etiqueta: '7:45 PM' },
+    { hhmm: '20:00', etiqueta: '8:00 PM' },
+    { hhmm: '20:15', etiqueta: '8:15 PM' },
+    { hhmm: '20:30', etiqueta: '8:30 PM' },
+    { hhmm: '20:45', etiqueta: '8:45 PM' }
+]
+
+const SLOTS_SABADO = [
+    { hhmm: '11:00', etiqueta: '11:00 AM' },
+    { hhmm: '11:15', etiqueta: '11:15 AM' },
+    { hhmm: '11:30', etiqueta: '11:30 AM' },
+    { hhmm: '11:45', etiqueta: '11:45 AM' },
+    { hhmm: '12:00', etiqueta: '12:00 PM' },
+    { hhmm: '12:15', etiqueta: '12:15 PM' },
+    { hhmm: '12:30', etiqueta: '12:30 PM' },
+    { hhmm: '12:45', etiqueta: '12:45 PM' },
+    { hhmm: '13:00', etiqueta: '1:00 PM' },
+    { hhmm: '13:15', etiqueta: '1:15 PM' },
+    { hhmm: '13:30', etiqueta: '1:30 PM' },
+    { hhmm: '13:45', etiqueta: '1:45 PM' }
+]
+
+function obtenerSlotsPorDiaSemana(diaSemana: number) {
+    if (diaSemana >= 1 && diaSemana <= 4) return SLOTS_LUNES_JUEVES
+    if (diaSemana === 6) return SLOTS_SABADO
+    return []
+}
+
+function esNombreInvalido(nombre?: string | null): boolean {
+    if (!nombre) return true
+    const limpio = nombre.trim().toLowerCase()
+    return (
+        limpio === '' ||
+        limpio === 'n/a' ||
+        limpio === 'na' ||
+        limpio === 'nombre' ||
+        limpio === 'desconocido' ||
+        limpio === 'cliente whatsapp' ||
+        limpio === 'sin nombre' ||
+        limpio === 'none' ||
+        limpio === 'null' ||
+        limpio === 'undefined' ||
+        limpio.includes('@')
+    )
+}
+
 // =========================================================================
 // 🔐 FUNCIONES DE UTILERÍA Y AUTENTICACIÓN GOOGLE
 // =========================================================================
@@ -77,7 +130,6 @@ async function dispararAlertaInmediata(telefono: string, estatus: string, detall
             payload.thread = { name: `spaces/AAQAIpXMCK0/threads/${cliente.googleChatThreadId}` };
         }
 
-        console.log(`📡 [GOOGLE CHAT]: Despachando alerta hacia Google...`);
         let respuestaGoogle = await fetch(CHAT_WEBHOOK_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -113,15 +165,16 @@ async function dispararAlertaInmediata(telefono: string, estatus: string, detall
 
 async function registrarEnPrismaDB(telefono: string, nombre: string, mensaje: string, respuesta: string) {
     try {
+        const nombreSeguro = !esNombreInvalido(nombre) ? nombre.trim() : undefined
         return await prisma.cliente.upsert({
             where: { telefono: telefono },
             update: {
-                nombre: nombre !== 'Desconocido' && nombre !== 'Cliente WhatsApp' ? nombre : undefined,
+                nombre: nombreSeguro,
                 ultimaActividad: new Date()
             },
             create: {
                 telefono: telefono,
-                nombre: nombre,
+                nombre: nombreSeguro || 'Cliente WhatsApp',
                 ultimaActividad: new Date()
             }
         })
@@ -140,10 +193,31 @@ async function registrarCitaEnPrismaDB(
     tipo: string
 ) {
     try {
+        const citaExistente = await prisma.cita.findFirst({
+            where: {
+                telefono: telefono,
+                estado: 'PENDIENTE',
+                fechaCita: { gte: new Date() }
+            },
+            orderBy: { createdAt: 'desc' }
+        })
+
+        if (citaExistente) {
+            await prisma.cita.update({
+                where: { id: citaExistente.id },
+                data: {
+                    nombreCliente: !esNombreInvalido(nombreCliente) ? nombreCliente : citaExistente.nombreCliente,
+                    direccion,
+                    fechaCita: new Date(fechaIso)
+                }
+            })
+            return
+        }
+
         await prisma.cita.create({
             data: {
                 telefono: telefono,
-                nombreCliente: nombreCliente,
+                nombreCliente: !esNombreInvalido(nombreCliente) ? nombreCliente : 'Cliente WhatsApp',
                 direccion: direccion,
                 fechaCita: new Date(fechaIso),
                 distanciaKm: distancia,
@@ -273,8 +347,38 @@ async function registrarFinanzasEnFacturacion(
     }
 }
 
+// =========================================================================
+// 📅 LECTURA PREVIA DE GOOGLE CALENDAR (PARA DETECTAR SLOTS DE 15 MIN OCUPADOS)
+// =========================================================================
+async function obtenerEventosOcupadosCalendar(fechaInicio: Date, fechaFin: Date) {
+    try {
+        const auth = obtenerAuthGoogle(['https://www.googleapis.com/auth/calendar.readonly'])
+        const calendar = google.calendar({ version: 'v3', auth })
+
+        const res = await calendar.events.list({
+            calendarId: CALENDAR_ID,
+            timeMin: fechaInicio.toISOString(),
+            timeMax: fechaFin.toISOString(),
+            singleEvents: true,
+            orderBy: 'startTime'
+        })
+
+        return (res.data.items || [])
+            .filter(ev => ev.status !== 'cancelled' && ev.start?.dateTime && ev.end?.dateTime)
+            .map(ev => ({
+                startMs: new Date(ev.start!.dateTime!).getTime(),
+                endMs: new Date(ev.end!.dateTime!).getTime(),
+                summary: ev.summary || ''
+            }))
+    } catch (err) {
+        console.error('⚠️ No se pudieron leer eventos previos de Calendar:', err)
+        return []
+    }
+}
+
 async function procesarCitaEnCalendar(
     telefono: string,
+    nombreCliente: string,
     fechaIso: string,
     mensajeCliente: string,
     rangosBloqueados: { inicioIso: string; finIso: string; motivo: string }[] = []
@@ -294,11 +398,14 @@ async function procesarCitaEnCalendar(
 
         const fechaConOffset = fechaIso.includes('-06:00') || fechaIso.includes('Z')
             ? fechaIso
-            : `${fechaIso}-06:00`;
+            : `${fechaIso}-06:00`
 
-        const inicioCita = new Date(fechaConOffset)
-        const finCita = new Date(inicioCita.getTime() + (30 * 60 * 1000))
+        let inicioCita = new Date(fechaConOffset)
+        let finCita = new Date(inicioCita.getTime() + (DURACION_CITA_MINUTOS * 60 * 1000))
+        let fechaIsoFinal = fechaIso
+        let autoReubicada = false
 
+        // Verificar disponibilidad exacta en ese bloque de 15 minutos
         const listaEventos = await calendar.events.list({
             calendarId: CALENDAR_ID,
             timeMin: inicioCita.toISOString(),
@@ -306,24 +413,100 @@ async function procesarCitaEnCalendar(
             singleEvents: true,
         })
 
-        if (listaEventos.data.items && listaEventos.data.items.length > 0) {
-            const yaAgendadoPorMismoCliente = listaEventos.data.items.some(evento => evento.summary?.includes(`[${telefono}]`))
+        const eventosChoque = (listaEventos.data.items || []).filter(e => e.status !== 'cancelled')
+
+        if (eventosChoque.length > 0) {
+            const yaAgendadoPorMismoCliente = eventosChoque.some(evento => evento.summary?.includes(`[${telefono}]`))
             if (yaAgendadoPorMismoCliente) {
-                return { exitoso: true, eventId: listaEventos.data.items[0].id, yaExistia: true }
+                return {
+                    exitoso: true,
+                    eventId: eventosChoque[0].id,
+                    yaExistia: true,
+                    fechaIsoFinal,
+                    autoReubicada: false
+                }
             }
-            return { exitoso: false, motivo: 'ocupado' }
+
+            // 🔄 AUTO-REUBICACIÓN AL SIGUIENTE SLOT DE 15 MIN DEL MISMO DÍA (SIN ESCALAR A HUMANO)
+            const diaPrueba = new Date(`${fechaSoloDia}T12:00:00`)
+            const slotsDelDia = obtenerSlotsPorDiaSemana(diaPrueba.getDay())
+            const horaPedida = fechaIso.split('T')[1]?.slice(0, 5) || ''
+
+            const eventosDia = await obtenerEventosOcupadosCalendar(
+                new Date(`${fechaSoloDia}T00:00:00-06:00`),
+                new Date(`${fechaSoloDia}T23:59:59-06:00`)
+            )
+
+            const slotAlternativo = slotsDelDia.find(s => {
+                if (s.hhmm <= horaPedida) return false
+                const sStart = new Date(`${fechaSoloDia}T${s.hhmm}:00-06:00`).getTime()
+                const sEnd = sStart + DURACION_CITA_MINUTOS * 60 * 1000
+                const ocupado = eventosDia.some(ev => sStart < ev.endMs && sEnd > ev.startMs)
+                return !ocupado
+            })
+
+            if (!slotAlternativo) {
+                return { exitoso: false, motivo: 'dia_lleno' }
+            }
+
+            fechaIsoFinal = `${fechaSoloDia}T${slotAlternativo.hhmm}:00`
+            inicioCita = new Date(`${fechaIsoFinal}-06:00`)
+            finCita = new Date(inicioCita.getTime() + DURACION_CITA_MINUTOS * 60 * 1000)
+            autoReubicada = true
+        }
+
+        // 🔄 REAGENDAMIENTO LIMPIO: Si el mismo cliente ya tenía una cita futura en otro horario, la movemos
+        const citasFuturasCliente = await calendar.events.list({
+            calendarId: CALENDAR_ID,
+            timeMin: new Date().toISOString(),
+            q: `[${telefono}]`,
+            singleEvents: true
+        })
+
+        const eventoPrevio = citasFuturasCliente.data.items?.find(
+            e => e.status !== 'cancelled' && e.summary?.includes(`[${telefono}]`)
+        )
+        const etiquetaNombre = !esNombreInvalido(nombreCliente) ? nombreCliente : 'Cliente WhatsApp'
+        const tituloEvento = `🔬 Visita Soltecot - ${etiquetaNombre} [${telefono}]`
+
+        if (eventoPrevio?.id) {
+            const actualizado = await calendar.events.patch({
+                calendarId: CALENDAR_ID,
+                eventId: eventoPrevio.id,
+                requestBody: {
+                    summary: tituloEvento,
+                    description: `Cliente: ${etiquetaNombre}\nContacto: ${telefono}\nDuración: 15 min\nReagendado: ${mensajeCliente}`,
+                    start: { dateTime: inicioCita.toISOString() },
+                    end: { dateTime: finCita.toISOString() },
+                }
+            })
+            return {
+                exitoso: true,
+                eventId: actualizado.data.id,
+                yaExistia: false,
+                reagendada: true,
+                autoReubicada,
+                fechaIsoFinal
+            }
         }
 
         const nuevoEvento = await calendar.events.insert({
             calendarId: CALENDAR_ID,
             requestBody: {
-                summary: `🔬 Visita Laboratorio Soltecot [${telefono}]`,
-                description: `Contacto: ${telefono}\nSolicitud: ${mensajeCliente}`,
+                summary: tituloEvento,
+                description: `Cliente: ${etiquetaNombre}\nContacto: ${telefono}\nDuración: 15 min\nSolicitud: ${mensajeCliente}`,
                 start: { dateTime: inicioCita.toISOString() },
                 end: { dateTime: finCita.toISOString() },
             },
         })
-        return { exitoso: true, eventId: nuevoEvento.data.id, yaExistia: false }
+        return {
+            exitoso: true,
+            eventId: nuevoEvento.data.id,
+            yaExistia: false,
+            reagendada: false,
+            autoReubicada,
+            fechaIsoFinal
+        }
     } catch (error: any) {
         return { exitoso: false, motivo: 'error' }
     }
@@ -462,7 +645,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
             })
 
             let clienteIdParaTicket = clienteExpress.id
-            let nombreClienteEstetico = clienteExpress.nombre && clienteExpress.nombre !== 'Desconocido' && clienteExpress.nombre !== 'Cliente WhatsApp'
+            let nombreClienteEstetico = !esNombreInvalido(clienteExpress.nombre)
                 ? clienteExpress.nombre : 'Cliente WhatsApp'
 
             let ticketActivo = ticketMasReciente
@@ -541,7 +724,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
             const mensajesAnteriores = await prisma.mensaje.findMany({
                 where: { clienteId: clientePrisma.id },
                 orderBy: { createdAt: 'desc' },
-                take: 10
+                take: 12
             });
 
             if (mensajesAnteriores.length > 0) {
@@ -573,7 +756,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
         historial = []
     }
     historial.push({ role: 'user', parts: [{ text: mensajeCliente }] })
-    if (historial.length > 12) historial = historial.slice(-12)
+    if (historial.length > 14) historial = historial.slice(-14)
 
     const esPreventaActiva = ticketMasReciente && ticketMasReciente.estado === 'ESPERANDO_APROBACION';
     const folioOrden = esPreventaActiva ? ticketMasReciente.numeroOrden : 'SOL-REM-PENDIENTE';
@@ -583,7 +766,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
         ? `$${ticketMasReciente.costoReparacion} MXN` : 'Por cotizar';
 
     // =========================================================================
-    // 📅 CÁLCULO EXACTO DE AGENDA DISPONIBLE (HORA MÉXICO + BLOQUEOS NEON DB)
+    // 📅 CÁLCULO EXACTO DE AGENDA EN TIEMPO REAL (SLOTS DE 15 MIN + GOOGLE CALENDAR + NEON DB)
     // =========================================================================
     const ahoraMxStr = new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' });
     const hoyMx = new Date(ahoraMxStr);
@@ -626,21 +809,37 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
         return rangosBloqueados.some(r => isoDate >= r.inicioIso && isoDate <= r.finIso);
     };
 
+    // Leemos los eventos ya ocupados en Google Calendar de los próximos 30 días
+    const finRangoCalendar = new Date(hoyMx.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const eventosOcupados = await obtenerEventosOcupadosCalendar(new Date(), finRangoCalendar);
+
+    // Calculamos los próximos 12 días hábiles reales con sus huecos exactos de 15 minutos
     const diasDisponiblesReales: string[] = [];
     const cursorDia = new Date(hoyMx);
-    cursorDia.setDate(cursorDia.getDate() + 1);
+    cursorDia.setDate(cursorDia.getDate() + 1); // A partir de mañana
 
-    for (let i = 0; i < 45 && diasDisponiblesReales.length < 5; i++) {
+    for (let i = 0; i < 45 && diasDisponiblesReales.length < 12; i++) {
         const diaSemana = cursorDia.getDay(); // 0=Dom, 1=Lun, 2=Mar, 3=Mié, 4=Jue, 5=Vie, 6=Sáb
         const isoActual = formatIsoLocal(cursorDia);
-        const esDiaLaboral = (diaSemana >= 1 && diaSemana <= 4) || diaSemana === 6;
+        const slotsBase = obtenerSlotsPorDiaSemana(diaSemana);
 
-        if (esDiaLaboral && !estaBloqueadoIso(isoActual)) {
-            const nombreFecha = cursorDia.toLocaleDateString('es-MX', {
-                weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+        if (slotsBase.length > 0 && !estaBloqueadoIso(isoActual)) {
+            const slotsLibres = slotsBase.filter(slot => {
+                const slotInicioMs = new Date(`${isoActual}T${slot.hhmm}:00-06:00`).getTime();
+                const slotFinMs = slotInicioMs + DURACION_CITA_MINUTOS * 60 * 1000;
+                const hayChoque = eventosOcupados.some(
+                    ev => slotInicioMs < ev.endMs && slotFinMs > ev.startMs
+                );
+                return !hayChoque;
             });
-            const horarioDia = diaSemana === 6 ? '11:00 AM a 2:00 PM' : '7:00 PM a 9:00 PM';
-            diasDisponiblesReales.push(`• ${nombreFecha} [${isoActual}] -> Horario: ${horarioDia}`);
+
+            if (slotsLibres.length > 0) {
+                const nombreFecha = cursorDia.toLocaleDateString('es-MX', {
+                    weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'
+                });
+                const listaHoras = slotsLibres.map(s => `${s.etiqueta} [${isoActual}T${s.hhmm}:00]`).join(', ');
+                diasDisponiblesReales.push(`• ${nombreFecha}:\n  LIBRES: ${listaHoras}`);
+            }
         }
         cursorDia.setDate(cursorDia.getDate() + 1);
     }
@@ -653,7 +852,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
         }).join('\n')}\n\n`
         : '';
 
-    const instruccionesCalendario = `${bloqueBloqueosTexto}✅ PRÓXIMAS FECHAS REALES DISPONIBLES PARA CITAS (USA ÚNICAMENTE ESTAS):\n${diasDisponiblesReales.join('\n')}`;
+    const instruccionesCalendario = `${bloqueBloqueosTexto}✅ AGENDA REAL DISPONIBLE (HORARIOS LIBRES DE 15 MIN — USA ÚNICAMENTE ESTOS):\n${diasDisponiblesReales.join('\n')}`;
 
     const sabadoCalc = new Date(hoyMx);
     sabadoCalc.setDate(hoyMx.getDate() + ((6 - hoyMx.getDay() + 7) % 7));
@@ -700,7 +899,8 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                 instruccionesCalendario,
                 tiempoEntregaActual: configTaller?.tiempoEntregaActual,
                 notaCargaTrabajo: configTaller?.notaCargaTrabajo,
-                catalogoExtra
+                catalogoExtra,
+                nombreClienteActual: clientePrisma?.nombre
             });
 
             const response = await ai.models.generateContent({
@@ -780,18 +980,32 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
 
         const telefonoParaCita = telefono10Digitos
 
-        if (nombreCrm.toLowerCase() === 'nombre' || nombreCrm.toLowerCase() === 'desconocido' || nombreCrm.includes('@')) {
-            if (clientePrisma && clientePrisma.nombre && clientePrisma.nombre !== 'Desconocido' && clientePrisma.nombre !== 'Cliente WhatsApp') {
+        if (esNombreInvalido(nombreCrm)) {
+            if (!esNombreInvalido(clientePrisma?.nombre)) {
                 nombreCrm = clientePrisma.nombre
             } else {
                 nombreCrm = 'Cliente WhatsApp'
             }
         }
 
-        if (dispositivoCrm.toLowerCase() === 'dispositivo' || dispositivoCrm.toLowerCase() === 'no especificado') dispositivoCrm = 'PC/Laptop'
-        if (fallaCrm.toLowerCase() === 'falla' || fallaCrm.toLowerCase() === 'no especificada') fallaCrm = 'Soporte General'
+        if (dispositivoCrm.toLowerCase() === 'dispositivo' || dispositivoCrm.toLowerCase() === 'no especificado' || dispositivoCrm.toLowerCase() === 'n/a') {
+            dispositivoCrm = ticketMasReciente?.equipo || 'Equipo'
+        }
+        if (fallaCrm.toLowerCase() === 'falla' || fallaCrm.toLowerCase() === 'no especificada' || fallaCrm.toLowerCase() === 'n/a') {
+            fallaCrm = ticketMasReciente?.fallaReportada || 'Soporte General'
+        }
 
         await registrarEnPrismaDB(telefonoParaCita, nombreCrm, mensajeCliente, respuestaWhatsApp)
+
+        if (matchCrm && ticketMasReciente && ticketMasReciente.numeroOrden.startsWith('LEAD-')) {
+            await prisma.ticket.update({
+                where: { id: ticketMasReciente.id },
+                data: {
+                    equipo: dispositivoCrm,
+                    fallaReportada: fallaCrm
+                }
+            }).catch(() => { })
+        }
 
         if (matchAgente) {
             const clienteActualizado = await prisma.cliente.upsert({
@@ -848,23 +1062,37 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
             } else {
                 const resultadoAgenda = await procesarCitaEnCalendar(
                     telefonoParaCita,
+                    nombreCrm,
                     fechaExtraida,
                     mensajeCliente,
                     rangosBloqueados
                 )
                 if (resultadoAgenda.exitoso) {
-                    if (!resultadoAgenda.yaExistia) {
-                        respuestaWhatsApp = `${respuestaWhatsApp}\n\n🎫 *Cita Confirmada en Laboratorio*\n📅 *Fecha:* ${fechaParseada.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })}\n⏰ *Hora:* ${fechaParseada.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}\n\n¡Tu espacio de recepción ha quedado reservado con éxito! 🛠️⚙️`
+                    const fechaEfectivaIso = resultadoAgenda.fechaIsoFinal || fechaExtraida
+                    const fechaEfectivaObj = new Date(fechaEfectivaIso)
 
-                        await registrarCitaEnPrismaDB(telefonoParaCita, nombreCrm, 'Entrega Presencial en Caseta Principal', fechaExtraida, 0, 'ENTREGA')
+                    if (!resultadoAgenda.yaExistia) {
+                        const etiquetaTitulo = resultadoAgenda.reagendada
+                            ? '🔄 *Cita Reagendada en Laboratorio*'
+                            : '🎫 *Cita Confirmada en Laboratorio*'
+
+                        const avisoReubicacion = resultadoAgenda.autoReubicada
+                            ? `\n⚡ _Nota: El horario anterior se ocupó justo hace un instante, así que te asigné automáticamente el siguiente turno disponible de 15 min._`
+                            : ''
+
+                        const lineaTitular = !esNombreInvalido(nombreCrm) ? `\n👤 *Titular:* ${nombreCrm}` : ''
+
+                        respuestaWhatsApp = `${respuestaWhatsApp}${avisoReubicacion}\n\n${etiquetaTitulo}${lineaTitular}\n📅 *Fecha:* ${fechaEfectivaObj.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })}\n⏰ *Hora:* ${fechaEfectivaObj.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })} (turno de 15 min)\n\n⚠️ *Importante:* Por bioseguridad del laboratorio, no recibimos equipos con plaga de insectos.\n¡Tu espacio de recepción ha quedado reservado con éxito! 🛠️⚙️`
+
+                        await registrarCitaEnPrismaDB(telefonoParaCita, nombreCrm, 'Entrega Presencial en Caseta Principal', fechaEfectivaIso, 0, 'ENTREGA')
 
                         const clienteDb = await prisma.cliente.upsert({
                             where: { telefono: telefonoParaCita },
-                            update: { nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true },
-                            create: { telefono: telefonoParaCita, nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true }
+                            update: { nombre: nombreCrm, atendidoPorBot: true, ultimaActividad: new Date(), tieneMensajesSinLeer: true },
+                            create: { telefono: telefonoParaCita, nombre: nombreCrm, atendidoPorBot: true, ultimaActividad: new Date(), tieneMensajesSinLeer: true }
                         });
 
-                        const tagIso = `[ISO_DATE: ${fechaExtraida}]`
+                        const tagIso = `[ISO_DATE: ${fechaEfectivaIso}]`
 
                         await prisma.ticket.upsert({
                             where: { numeroOrden: `LEAD-${telefonoParaCita}` },
@@ -873,7 +1101,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                                 fallaReportada: `${fallaCrm} (Cita Presencial)`,
                                 estado: 'ESPERANDO_APROBACION',
                                 notasInternas: `${tagIso} [AGENDADO] Cita presencial agendada por IA`,
-                                botActivo: false
+                                botActivo: true
                             },
                             create: {
                                 numeroOrden: `LEAD-${telefonoParaCita}`,
@@ -882,52 +1110,21 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                                 estado: 'ESPERANDO_APROBACION',
                                 clienteId: clienteDb.id,
                                 notasInternas: `${tagIso} [AGENDADO] Cita presencial agendada por IA`,
-                                botActivo: false
+                                botActivo: true
                             }
                         });
 
                         await dispararAlertaInmediata(
                             telefonoParaCita,
                             'AGENDADO',
-                            `${nombreCrm} agendó Visita para el ${fechaParseada.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })} a las ${fechaParseada.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`
+                            `${nombreCrm} ${resultadoAgenda.reagendada ? 'reagendó' : 'agendó'} Visita para el ${fechaEfectivaObj.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })} a las ${fechaEfectivaObj.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`
                         )
                     }
                     estatusLead = 'AGENDADO'
                 } else {
-                    const clienteDb = await prisma.cliente.upsert({
-                        where: { telefono: telefonoParaCita },
-                        update: { nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true },
-                        create: { telefono: telefonoParaCita, nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true }
-                    });
-
-                    await prisma.ticket.upsert({
-                        where: { numeroOrden: `LEAD-${telefonoParaCita}` },
-                        update: {
-                            equipo: dispositivoCrm,
-                            fallaReportada: `${fallaCrm} (Cruce Cita)`,
-                            estado: 'ESPERANDO_APROBACION',
-                            notasInternas: `[CRUCE_HORARIOS] Intento de agendamiento para: ${fechaExtraida}. Bot pausado.`,
-                            botActivo: false
-                        },
-                        create: {
-                            numeroOrden: `LEAD-${telefonoParaCita}`,
-                            equipo: dispositivoCrm,
-                            fallaReportada: `${fallaCrm} (Cruce Cita)`,
-                            estado: 'ESPERANDO_APROBACION',
-                            clienteId: clienteDb.id,
-                            notasInternas: `[CRUCE_HORARIOS] Intento de agendamiento para: ${fechaExtraida}. Bot pausado.`,
-                            botActivo: false
-                        }
-                    });
-
-                    respuestaWhatsApp = `¡Hola, ${nombreCrm}! Noté un pequeño ajuste en la agenda en tiempo real para esa hora. Para no hacerte perder tiempo, le acabo de transferir tu chat al Ingeniero Julio para que te confirme la cita de inmediato. Un momento por favor 🧑‍🔧`
-
-                    await dispararAlertaInmediata(
-                        telefonoParaCita,
-                        'ERROR_HORARIO',
-                        `⚠️ CRUCE DE HORARIOS: ${nombreCrm} intentó agendar (${fechaExtraida}) pero el espacio está ocupado o bloqueado. Se desactivó el bot para atención manual.`
-                    );
-
+                    // Solo llega aquí si el día completo se llenó o cae en fecha bloqueada
+                    const saludoSeguro = !esNombreInvalido(nombreCrm) ? `¡Hola, ${nombreCrm}!` : '¡Hola!'
+                    respuestaWhatsApp = `${saludoSeguro} Ese día ya tiene todos los turnos de 15 minutos ocupados o el laboratorio permanece cerrado. ¿Te gustaría que revisemos disponibilidad para el siguiente día hábil? 🗓️`
                     estatusLead = 'POR_AGENDAR'
                 }
             }
@@ -938,8 +1135,8 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
 
             const clienteDb = await prisma.cliente.upsert({
                 where: { telefono: telefonoParaCita },
-                update: { nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true },
-                create: { telefono: telefonoParaCita, nombre: nombreCrm, atendidoPorBot: false, ultimaActividad: new Date(), tieneMensajesSinLeer: true }
+                update: { nombre: nombreCrm, atendidoPorBot: true, ultimaActividad: new Date(), tieneMensajesSinLeer: true },
+                create: { telefono: telefonoParaCita, nombre: nombreCrm, atendidoPorBot: true, ultimaActividad: new Date(), tieneMensajesSinLeer: true }
             });
 
             const notasConEtiquetaLogistica = `[RECOLECCION] [GUIA PENDIENTE] Datos de envío extraídos: ${datosGuiaExtraidos}`
@@ -951,7 +1148,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                     fallaReportada: `${fallaCrm} (Requiere Envío)`,
                     estado: 'ESPERANDO_APROBACION',
                     notasInternas: notasConEtiquetaLogistica,
-                    botActivo: false
+                    botActivo: true
                 },
                 create: {
                     numeroOrden: `LEAD-${telefonoParaCita}`,
@@ -960,7 +1157,7 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
                     estado: 'ESPERANDO_APROBACION',
                     clienteId: clienteDb.id,
                     notasInternas: notasConEtiquetaLogistica,
-                    botActivo: false
+                    botActivo: true
                 }
             });
 
@@ -972,8 +1169,16 @@ async function ejecutarLogicaIA(mensajeCliente: string, numeroCliente: string) {
             estatusLead = 'GUIA_PENDIENTE';
         }
 
+        if (matchFiscal && reqFactura === 'SI') {
+            await dispararAlertaInmediata(
+                telefonoParaCita,
+                '🧾 DATOS FISCALES RECIBIDOS',
+                `Cliente *${nombreCrm}* (${telefonoParaCita}) solicitó factura:\n• RFC: ${rfcCrm}\n• Razón Social: ${nombreFiscalCrm}\n• CP: ${cpCrm} | Régimen: ${regimenCrm}\n• Uso CFDI: ${usoCfdiCrm} | Correo: ${correoCrm}`
+            );
+        }
+
         historial.push({ role: 'model', parts: [{ text: respuestaWhatsApp }] })
-        if (historial.length > 12) historial = historial.slice(-12)
+        if (historial.length > 14) historial = historial.slice(-14)
         MEMORIA_CHAT.set(numeroCliente, historial)
 
         // 🚀 DISPARO A WHATSAPP Y ENCABEZADO DE IMAGEN (INFOGRAFÍA)
@@ -1300,7 +1505,7 @@ export async function POST(req: Request) {
                     }
                 });
 
-                const nombreEsteticoReact = cliente.nombre || 'WhatsApp';
+                const nombreEsteticoReact = !esNombreInvalido(cliente.nombre) ? cliente.nombre : 'WhatsApp';
                 await dispararAlertaInmediata(
                     telefono10Digitos,
                     '💬 CLIENTE REACTIVADO',
