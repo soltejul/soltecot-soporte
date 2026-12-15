@@ -101,6 +101,7 @@ export default function ChatPanel({
     const [tarifasDisponibles, setTarifasDisponibles] = useState<any[]>([])
     const [cotizacionGanadora, setCotizacionGanadora] = useState<any>(null)
     const [generandoGuia, setGenerandoGuia] = useState(false)
+    const [ultimaGuiaGenerada, setUltimaGuiaGenerada] = useState<string | null>(null)
 
     // 🏠 DATOS DE DOMICILIO DEL CLIENTE PARA SKYDROPS PRO V2
     const [calleNumero, setCalleNumero] = useState('')
@@ -110,6 +111,27 @@ export default function ChatPanel({
     const [estadoCliente, setEstadoCliente] = useState('MEX')
     const [correoCliente, setCorreoCliente] = useState('')
     const [referenciaCliente, setReferenciaCliente] = useState('')
+
+    const limpiarFormularioEnvio = () => {
+        setModalCotizadorAbierto(false)
+        setZipCodeDestino('')
+        setTarifasDisponibles([])
+        setCotizacionGanadora(null)
+        setCalleNumero('')
+        setColoniaCliente('')
+        setColoniasOpciones([])
+        setMunicipioCliente('')
+        setEstadoCliente('MEX')
+        setCorreoCliente('')
+        setReferenciaCliente('')
+    }
+
+    // Reinicia el cotizador automáticamente al cambiar de conversación
+    useEffect(() => {
+        limpiarFormularioEnvio()
+        const matchTrackingNota = ticketSeleccionado?.notasInternas?.match(/Tracking:\s*([^\s|]+)/i)
+        setUltimaGuiaGenerada(matchTrackingNota ? matchTrackingNota[1] : null)
+    }, [telefonoRescate, ticketSeleccionado?.notasInternas])
 
     useEffect(() => {
         if (ticketSeleccionado?.fechaAgendada) {
@@ -227,7 +249,6 @@ export default function ChatPanel({
             const data = await res.json()
 
             if (res.ok && data.success) {
-                // Pre-llenar ubicación del cliente detectada por C.P.
                 const ubicacionCliente = sentido === 'entrada' ? data.ubicacionOrigen : data.ubicacionDestino
                 if (ubicacionCliente) {
                     setEstadoCliente(ubicacionCliente.area_level1 || 'MEX')
@@ -320,6 +341,10 @@ export default function ChatPanel({
                 throw new Error(data.error || 'Error al procesar la guía con Skydrops.')
             }
 
+            // ✅ Cerramos y limpiamos el cotizador automáticamente tras emitir con éxito
+            setUltimaGuiaGenerada(data.trackingNumber || null)
+            limpiarFormularioEnvio()
+
             if (data.labelUrl) {
                 window.open(data.labelUrl, '_blank')
                 alert(`¡Guía de ${data.carrierName || cotizacionGanadora.proveedor} creada con éxito!\n\nNúmero de rastreo: ${data.trackingNumber}\n\nSe enviaron las instrucciones automáticas a ${nombreCliente} por WhatsApp.`)
@@ -402,6 +427,11 @@ export default function ChatPanel({
                         </div>
                         <p className="text-[10px] sm:text-[11px] text-zinc-400 flex items-center gap-2 mt-0.5">
                             <span className="font-mono text-emerald-400">📱 {telefonoRescate}</span>
+                            {ultimaGuiaGenerada && (
+                                <span className="bg-emerald-950/80 border border-emerald-700/60 text-emerald-300 font-mono text-[9px] px-1.5 py-0.5 rounded">
+                                    📦 Guía: #{ultimaGuiaGenerada}
+                                </span>
+                            )}
                         </p>
                     </div>
                 </div>
@@ -488,7 +518,7 @@ export default function ChatPanel({
                         onClick={() => setModalCotizadorAbierto(!modalCotizadorAbierto)}
                         className="bg-blue-950/40 hover:bg-blue-900/60 text-blue-400 text-[10px] sm:text-[11px] px-2.5 py-1 rounded border border-blue-900/50 transition-colors font-bold flex items-center gap-1"
                     >
-                        📦 Envíos
+                        📦 {ultimaGuiaGenerada ? 'Nueva Guía' : 'Envíos'}
                     </button>
 
                     <button
@@ -611,10 +641,8 @@ export default function ChatPanel({
                         </button>
                     </div>
 
-                    {/* SELECTOR DE PAQUETERÍAS + DATOS DE DOMICILIO DEL CLIENTE */}
                     {cotizacionGanadora && (
                         <div className="mt-4 space-y-3">
-                            {/* Lista de paqueterías a domicilio disponibles */}
                             {tarifasDisponibles.length > 1 && (
                                 <div>
                                     <label className="block text-[10px] text-zinc-400 mb-1 font-mono">
@@ -637,7 +665,6 @@ export default function ChatPanel({
                                 </div>
                             )}
 
-                            {/* Formulario compacto de dirección del cliente (obligatorio en Skydropx Pro v2) */}
                             <div className="p-3 bg-zinc-950/90 border border-zinc-800 rounded-lg space-y-2">
                                 <p className="text-[10px] font-mono text-amber-400 font-bold uppercase">
                                     🏠 Datos del Domicilio del Cliente (Requeridos por Skydropx)
@@ -693,7 +720,6 @@ export default function ChatPanel({
                                 </div>
                             </div>
 
-                            {/* Tarjeta final de emisión */}
                             <div className="p-3 bg-blue-950/20 border border-blue-900/50 rounded-lg flex items-center justify-between flex-wrap gap-2">
                                 <div>
                                     <p className="text-blue-400 font-bold uppercase">{cotizacionGanadora.proveedor}</p>
