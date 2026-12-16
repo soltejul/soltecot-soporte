@@ -70,13 +70,13 @@ async function agendarEnGoogleCalendar(telefono: string, nombreCliente: string, 
             : `${fechaIso}-06:00`
 
         const inicioCita = new Date(fechaConOffset)
-        const finCita = new Date(inicioCita.getTime() + (30 * 60 * 1000)) // Slot de 30 minutos
+        const finCita = new Date(inicioCita.getTime() + (15 * 60 * 1000)) // Slot estándar de 15 minutos
 
         const nuevoEvento = await calendar.events.insert({
             calendarId: CALENDAR_ID,
             requestBody: {
-                summary: `🔬 Visita Presencial Soltecot [${telefono}]`,
-                description: `Cliente: ${nombreCliente}\nTeléfono: ${telefono}\nEquipo: ${equipo}\nOrigen: Fijado desde Dashboard Admin`,
+                summary: `🔬 Visita Soltecot - ${nombreCliente} [${telefono}]`,
+                description: `Cliente: ${nombreCliente}\nTeléfono: ${telefono}\nEquipo: ${equipo}\nDuración: 15 min\nOrigen: Fijado desde Dashboard Admin`,
                 start: { dateTime: inicioCita.toISOString() },
                 end: { dateTime: finCita.toISOString() },
             },
@@ -138,7 +138,6 @@ async function enviarPlantillaMeta(
 
     let paramEstatus = MAPEO_ESTATUS_HUMANO[estatusFormateado] || String(estatusFormateado || 'ACTUALIZADO').trim()
 
-    // ⏱️ Si el equipo ingresa a banco de trabajo, adjuntar el tiempo estimado vigente
     if (estatusFormateado === 'RECIBIDO') {
         const tiempoEntrega = await obtenerTiempoEntregaVigente()
         paramEstatus = `⚙️ RECIBIDO EN LABORATORIO (Tiempo estimado de entrega: ${tiempoEntrega}) - Responde "ENTERADO" para confirmar la recepción de tu equipo.`
@@ -274,7 +273,6 @@ export async function POST(request: Request) {
         let folioAsignado = ''
         let esUnificacion = false
 
-        // 🛡️ GENERADOR ANTI-DUPLICADOS (Busca el número mayor real en la DB)
         const obtenerSiguienteFolioOficial = async () => {
             const todosLosTicketsSOL = await prisma.ticket.findMany({
                 where: { numeroOrden: { startsWith: 'SOL-' } },
@@ -434,6 +432,19 @@ export async function PATCH(request: Request) {
         })
 
         if (!ticket) return NextResponse.json({ error: 'Ticket no encontrado' }, { status: 404 })
+
+        // 🛡️ CANDADO DE PRESUPUESTO: Evita enviar "Responde VER" si el monto no está cargado o es 0
+        if (nuevoEstado === 'ESPERANDO_APROBACION') {
+            const montoEfectivo = costoReparacion !== undefined
+                ? parseFloat(String(costoReparacion))
+                : Number(ticket.costoReparacion || 0)
+
+            if (!montoEfectivo || isNaN(montoEfectivo) || montoEfectivo <= 0) {
+                return NextResponse.json({
+                    error: '⚠️ Primero ingresa el monto del presupuesto ($) y pulsa "🚀 Inyectar" antes de cambiar a Aprobación Pendiente.'
+                }, { status: 400 })
+            }
+        }
 
         let telefonoFinal = ticket.cliente.telefono
         if (telefonoNuevo) {

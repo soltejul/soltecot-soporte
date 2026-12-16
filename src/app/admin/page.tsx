@@ -698,24 +698,35 @@ export default function AdminDashboard() {
         const apagarBot = estadosManuales.includes(nuevoEstado)
 
         try {
+            const payload: any = {
+                ticketId: ticketSeleccionado.id,
+                nuevoEstado: nuevoEstado,
+                botActivo: !apagarBot,
+                reenviarNotificacion: true
+            }
+
+            if (costoReparacion && !isNaN(Number(costoReparacion)) && Number(costoReparacion) > 0) {
+                payload.costoReparacion = parseFloat(costoReparacion)
+            }
+
             const res = await fetch('/api/tickets', {
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    ticketId: ticketSeleccionado.id,
-                    nuevoEstado: nuevoEstado,
-                    botActivo: !apagarBot,
-                    reenviarNotificacion: true
-                })
+                body: JSON.stringify(payload)
             })
+
+            const data = await res.json().catch(() => ({}))
 
             if (res.ok) {
                 reloadTickets()
                 reloadConversaciones()
                 reloadChatDirecto()
+            } else {
+                alert(data.error || 'No se pudo cambiar el estatus de la orden.')
             }
         } catch (error) {
             console.error('Error cambiando estatus:', error)
+            alert('Error de conexión al cambiar el estatus.')
         }
     }
 
